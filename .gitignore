@@ -1,0 +1,36 @@
+# Local secrets & environment
+.env
+.env.*
+!.env.example
+
+# Python virtual environments & bytecode
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# Node & test artifacts
+node_modules/
+npm-debug.log*
+*.log
+tmp/
+
+# Media, recordings & captures (never commit camera footage)
+*.mp4
+*.mkv
+*.ts
+*.h264
+*.h265
+*.hevc
+*.jpg
+*.jpeg
+*.png
+*.webp
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,26 @@
+# Example systemd unit for running the Tapo C660 Ultra-Low-Latency Viewer
+#
+# Install:
+#   sudo cp deploy/tapo-c660-viewer.service.example /etc/systemd/system/tapo-c660-viewer.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now tapo-c660-viewer.service
+
+[Unit]
+Description=Tapo C660 Ultra-Low-Latency WebCodecs Viewer & Direct TPAP PTZ
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/tapo-c660-low-latency
+EnvironmentFile=/opt/tapo-c660-low-latency/.env
+ExecStart=/usr/bin/env node /opt/tapo-c660-low-latency/src/server.mjs
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,11 @@
+[project]
+name = "tapo-c660-low-latency"
+version = "1.0.0"
+description = "Persistent direct port-443 TPAP SPAKE2+ PTZ daemon for the Tapo C660 ultra-low-latency viewer"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+dependencies = [
+    "pytapo>=3.4.43",
+    "requests>=2.31",
+]

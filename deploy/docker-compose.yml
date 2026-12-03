@@ -1,0 +1,22 @@
+services:
+  tapo-c660-viewer:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: tapo-c660-viewer
+    restart: unless-stopped
+    env_file:
+      - ../.env
+    environment:
+      BIND_HOST: "0.0.0.0"
+      PORT: "${PORT:-8865}"
+    ports:
+      # Bind to localhost by default; put HTTPS reverse proxy (Caddy/nginx/Tailscale) in front
+      - "127.0.0.1:${PORT:-8865}:${PORT:-8865}"
+    # If your camera is on a VLAN or you use a local go2rtc/Frigate on host loopback,
+    # you may switch to `network_mode: host` (and remove `ports:` above).
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m

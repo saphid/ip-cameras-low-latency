@@ -1,0 +1,2 @@
+pytapo>=3.4.43
+requests>=2.31

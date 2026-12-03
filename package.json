@@ -1,0 +1,35 @@
+{
+  "name": "tapo-c660-low-latency",
+  "version": "1.0.0",
+  "description": "Ultra-low-latency Tapo C660 4K HEVC / 720p H.264 WebCodecs + AudioWorklet viewer with direct port-443 TPAP SPAKE2+ PTZ and 60fps 4K digital micro-pan",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "main": "src/server.mjs",
+  "scripts": {
+    "start": "node src/server.mjs",
+    "check": "node --check src/config.mjs src/raw_ws.mjs src/raw_stream_hub.mjs src/direct_tapo_ptz.mjs src/ptz_tracker.mjs src/server.mjs scripts/privacy-audit.mjs tests/test_raw_stream.mjs tests/test_direct_ptz.mjs tests/test_server_e2e.mjs && node -e \"import('node:fs').then(fs=>{const h=fs.readFileSync('src/public/index.html','utf8');const m=h.match(/<script type=\\\"module\\\">([\\s\\S]*?)<\\/script>/);if(!m)throw new Error('Missing module script');const tmp='.html-check.tmp.mjs';fs.writeFileSync(tmp,m[1]);import('node:child_process').then(cp=>{try{cp.execFileSync(process.execPath,['--check',tmp],{stdio:'inherit'})}finally{fs.unlinkSync(tmp)}});});\" && python3 -B -m py_compile src/tapo_ptz_daemon.py",
+    "test": "node tests/test_direct_ptz.mjs && node tests/test_raw_stream.mjs && node tests/test_server_e2e.mjs",
+    "test:raw": "node tests/test_raw_stream.mjs",
+    "test:ptz": "node tests/test_direct_ptz.mjs",
+    "test:e2e": "node tests/test_server_e2e.mjs",
+    "audit:privacy": "node scripts/privacy-audit.mjs"
+  },
+  "keywords": [
+    "tapo",
+    "c660",
+    "tp-link",
+    "tpap",
+    "webcodecs",
+    "audioworklet",
+    "ptz",
+    "low-latency",
+    "hevc",
+    "h264",
+    "mpeg-ts",
+    "frigate",
+    "home-assistant"
+  ]
+}
