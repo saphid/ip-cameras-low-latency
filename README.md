@@ -1,69 +1,103 @@
-# IP Cameras Low-Latency Suite & Multi-Camera Hub
+<div align="center">
 
-Zero-buffer **WebCodecs + AudioWorklet** ultra-low-latency live viewers, direct LAN PTZ/device controllers, and a unified **Multi-Camera Hub** (All-at-Once live wall + full native Individual views) built with **zero npm runtime dependencies** on Node.js >= 22.
+# IP Cameras Low-Latency
 
-Instead of settling for slow RTSP re-encoding or cloud apps, each camera module talks directly to the **fastest native LAN transport** the hardware supports — demuxing raw NALUs and audio in pure Node.js, caching a warm GOP for `< 5 ms` catch-up, and streaming straight into browser WebCodecs + AudioWorklet.
+**Sub-50 ms LAN WebCodecs viewers, direct PTZ/device controls, and a unified Multi-Camera Hub — zero npm runtime dependencies.**
 
-## Supported Cameras & Hub
+[![Node >= 22](https://img.shields.io/badge/node-%3E%3D22-22c55e?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org)
+[![Zero Dependencies](https://img.shields.io/badge/npm%20deps-0-38bdf8?style=flat-square)](#)
+[![WebCodecs + AudioWorklet](https://img.shields.io/badge/playback-WebCodecs%20%2B%20AudioWorklet-a855f7?style=flat-square)](#)
+[![License: MIT](https://img.shields.io/badge/license-MIT-94a3b8?style=flat-square)](LICENSE)
 
-| Module | Directory | Native Stream Transport & Video | Native Audio | Direct Control Path | Default Port |
+[Why This Exists](#why-this-exists) · [Supported Cameras](#supported-cameras--benchmarks) · [Add Your Camera with AI](#add-any-camera-with-an-ai-agent) · [Quick Start](#quick-start) · [Architecture](#architecture) · [Testing](#verification--testing)
+
+</div>
+
+---
+
+## Why This Exists
+
+Most IP camera setups suffer from **1–5 seconds of glass-to-glass lag**, sluggish PTZ controls, and RTSP slot limits that starve Frigate or your NVR whenever someone opens a live view.
+
+The culprit is rarely the camera hardware — it's the stack in between (cloud relays, RTSP → FFmpeg transcoding, HLS/MSE chunk buffering, or Home Assistant entity round-trips).
+
+Instead of wrapping stock RTSP, every viewer in this repository talks directly to the **fastest native LAN protocol the camera actually speaks**, demuxes raw H.264/HEVC NAL units and audio in pure Node.js, caches a warm GOP for **`< 1 ms` catch-up**, and pushes frames over a zero-copy WebSocket straight into browser **WebCodecs (`VideoDecoder`)** and an **AudioWorklet** ring buffer.
+
+> **What happens when you actually probe the hardware:**
+> - **Tapo C660:** Bypassed RTSP completely → decrypted proprietary port-8800 AES-128-CBC MPEG-TS (`4K` HEVC + `16 kHz` PCMU) in pure JS, paired with persistent port-443 TPAP SPAKE2+ PTZ (**`~15–30 ms`** vs ~1.5 s through Home Assistant).
+> - **Tapo C210:** Discovered port-443 drops TLS on every request (`220–630 ms`), whereas ONVIF port-2020 responds in **`8–16 ms`** (~30× faster) — while port-8800 streams `2K` H.264 + `8 kHz` PCMA using **zero RTSP slots**, leaving Frigate & BirdNET-Go untouched.
+> - **Reolink Doorbell PoE:** Raced direct HTTP-FLV against local RTSP and beat RTSP by **`146–256 ms` on every IDR keyframe** with native `5MP` AVCC + `16 kHz` AAC-LC and zero FFmpeg.
+
+---
+
+## Supported Cameras & Benchmarks
+
+| Module | Directory | Native Stream Transport | Video & Audio | Direct Control Path | Measured Highlights |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Tapo C660** | [`cameras/tapo-c660/`](cameras/tapo-c660/) | Port-8800 AES-128-CBC MPEG-TS (`4K` HEVC / `720p` H.264) | `PCMU` 16 kHz | Direct port-443 TPAP SPAKE2+ keep-alive PTZ (`~15–30 ms`) | `8865` |
-| **Reolink Doorbell PoE** | [`cameras/reolink-doorbell/`](cameras/reolink-doorbell/) | Direct HTTP-FLV (`5MP` / `896×672` / `640×480` H.264 — beats RTSP by `146–256 ms`) | `AAC-LC` 16 kHz | Doorbell visitor/AI/safe controls + playback-only MSE fallback | `8866` |
-| **Tapo C210** | [`cameras/tapo-c210/`](cameras/tapo-c210/) | Port-8800 AES-128-CBC MPEG-TS (`2K 2304×1296` / `SD` H.264 — uses **0 RTSP slots**) | `PCMA` 8 kHz | Pure-Node ONVIF port-2020 PTZ (`~8–20 ms`), presets, floodlight, IR | `8867` |
-| **Multi-Camera Hub** | [`hub/`](hub/) | Same-origin reverse proxy + zero-copy RFC 6455 WS tunnel to all viewers | Unified solo audio (`PCMU` + `PCMA` + `AAC-LC`) | **All-at-Once** Mosaic/Grid live wall + **Individual** full native views | `8868` |
+| **Tapo C660** | [`cameras/tapo-c660/`](cameras/tapo-c660/) | Port-8800 AES-128-CBC MPEG-TS | `4K` HEVC / `720p` H.264 · `PCMU` 16 kHz | Direct port-443 TPAP SPAKE2+ PTZ (keep-alive) | `< 1 ms` warm catch-up · `~15–30 ms` PTZ · 60 fps 4K micro-pan |
+| **Reolink Doorbell PoE** | [`cameras/reolink-doorbell/`](cameras/reolink-doorbell/) | Direct HTTP-FLV (`channel0_{main,ext,sub}.bcs`) | `5MP` / `896×672` / `640×480` H.264 · `AAC-LC` 16 kHz | Doorbell visitor/AI/safe controls + MSE fallback | **146–256 ms faster** than RTSP · `0` FFmpeg · instant idle teardown |
+| **Tapo C210** | [`cameras/tapo-c210/`](cameras/tapo-c210/) | Port-8800 AES-128-CBC MPEG-TS (`0` RTSP slots) | `2K` (`2304×1296`) / `SD` H.264 · `PCMA` 8 kHz | Pure-Node ONVIF port-2020 PTZ + presets/light/IR | `~11–26 ms` net latency · `8–16 ms` ONVIF PTZ · `0.17 ms` decrypt |
+| **Multi-Camera Hub** | [`hub/`](hub/) | Same-origin reverse proxy + zero-copy WS tunnel | All cameras live at once + unified solo audio | **All-at-Once** Mosaic/Grid + **Individual** full UI | `22–32 ms` simultaneous live wall · `0` duplicate camera conns |
 
-Every camera viewer works **100% standalone** (no go2rtc, Frigate, or Home Assistant required) — with optional drop-in integrations for **Frigate**, **go2rtc**, and **Home Assistant**.
-
----
-
-## Add Any New Camera with an AI Agent
-
-Want to add a **Hikvision, Dahua, Amcrest, Reolink, Tapo, Ubiquiti, Wyze, or generic ONVIF** camera and squeeze every last millisecond out of it?
-
-Use our battle-tested deep-discovery prompt in **[`PROMPT.md`](PROMPT.md)**!
-
-It instructs a coding agent to:
-1. **Dig deep & race transports empirically** on your real hardware (proprietary binary ports, HTTP-FLV, encrypted MPEG-TS, RTSP TCP/UDP, ONVIF vs vendor HTTPS keep-alive vs binary control APIs) rather than falling back to slow RTSP/FFmpeg wrappers.
-2. **Build a zero-copy WebCodecs + AudioWorklet viewer** with `< 5 ms` warm GOP catch-up, 60 fps digital zoom/micro-pan, and standalone keyframe snapshots.
-3. **Enforce occupied-home physical safety & zero-idle hygiene** (read-only discovery, verified `Stop` + deadman timers, zero idle connections, strict CSRF/Host/Origin guards, zero secret/MAC leaks).
-4. **Plug straight into `hub/`** so your new camera appears immediately in both All-at-Once and Individual views, gated by offline + headless Chrome E2E tests and `npm run audit:privacy`.
-
-👉 **[Open `PROMPT.md` to copy the full prompt](PROMPT.md)**
+All viewers work **100% standalone** (zero go2rtc, Frigate, or Home Assistant required) — with optional drop-in integrations for **Frigate** (live AI boxes, zones, tap-to-follow), **Home Assistant** (hardware auto-track, floodlight, IR, doorbell controls), and **go2rtc** (WebRTC/MSE fallback).
 
 ---
 
-## Repository Layout
+## Add Any Camera with an AI Agent
+
+Have a **Hikvision, Dahua, Amcrest, Reolink, Tapo, Ubiquiti, Wyze, or ONVIF** camera you want running at sub-50 ms?
+
+We put our exact deep-discovery playbook into **[`PROMPT.md`](PROMPT.md)** — copy-paste it into your coding agent (Claude, Codex, Gemini, etc.) with your camera's model and LAN IP.
+
+It pushes the agent to **dig deep and go wild** instead of taking shortcuts:
+- **Probe every open port & proprietary binary stream** on the real camera and **race transports side-by-side** (HTTP-FLV, raw MPEG-TS, vendor binary ports, RTSP TCP/UDP, ONVIF vs vendor HTTPS keep-alive).
+- **Build a pure-Node zero-copy demuxer + warm GOP ring + WebCodecs/AudioWorklet UI** with 60 fps digital zoom/micro-pan and keyframe `/snapshot.jpg`.
+- **Enforce occupied-home physical safety & zero-idle hygiene** (read-only discovery, verified `Stop` + camera-side timeout + deadman fencing, auth circuit breakers, immediate tab-hide teardown, strict CSRF/Host/Origin guards).
+- **Wire the new camera straight into `hub/`** and verify it with synthetic offline tests, headless Chrome WebCodecs E2E, an adversarial review loop, and `npm run audit:privacy`.
+
+> 👉 **[Read and copy `PROMPT.md`](PROMPT.md)**
+
+---
+
+## Architecture
+
+```text
+┌────────────────────────────────────────────────────────────────────────────┐
+│                           LAN IP Cameras                                   │
+│  Tapo C660 (8800/443) · Reolink Doorbell (80 FLV) · Tapo C210 (8800/2020)  │
+└───────────────┬──────────────────────┬───────────────────────┬─────────────┘
+                │ AES-CBC MPEG-TS      │ Direct HTTP-FLV       │ AES-CBC + ONVIF
+                ▼                      ▼                       ▼
+┌───────────────────────┐  ┌───────────────────────┐  ┌───────────────────────┐
+│  cameras/tapo-c660/   │  │ cameras/reolink-door/ │  │  cameras/tapo-c210/   │
+│  127.0.0.1:8865       │  │  127.0.0.1:8866       │  │  127.0.0.1:8867       │
+│  4K HEVC + TPAP PTZ   │  │  5MP AVCC + AAC-LC    │  │  2K H.264 + ONVIF PTZ │
+└───────────┬───────────┘  └───────────┬───────────┘  └───────────┬───────────┘
+            └──────────────────────────┼──────────────────────────┘
+                                       │ Zero-copy WS + Same-Origin Proxy
+                                       ▼
+┌────────────────────────────────────────────────────────────────────────────┐
+│                       hub/ (127.0.0.1:8868)                                │
+│  • All-at-Once Mode : Multi-canvas WebCodecs Mosaic/Grid + Solo Audio      │
+│  • Individual Mode  : Closes unwatched grid sockets -> Full native camera  │
+│  • Zero Idle Policy : visibilitychange / pagehide tears down all streams   │
+└────────────────────────────────────────────────────────────────────────────┘
+```
+
+### Repository Layout
 
 ```text
 ip-cameras-low-latency/
-├── PROMPT.md                       # Copy-pasteable deep-digging agent prompt to add any new camera
+├── PROMPT.md                       # Copy-pasteable deep-discovery agent prompt
 ├── cameras/
-│   ├── tapo-c660/                  # Tapo C660 (4K HEVC / 720p H.264 + port-443 TPAP PTZ)
-│   │   ├── public/index.html
-│   │   └── tests/
-│   ├── tapo-c210/                  # Tapo C210 (2K / SD H.264 + pure-Node ONVIF port-2020 PTZ)
-│   │   └── tests/
-│   └── reolink-doorbell/           # Reolink Video Doorbell PoE (5MP HTTP-FLV + AAC-LC + controls)
-│       └── tests/
-├── hub/                            # Unified Multi-Camera Hub (All-at-Once Mosaic/Grid + Solo views)
-│   ├── server.mjs
-│   ├── index.html
-│   └── tests/
-├── deploy/                         # Dockerfile, docker-compose.yml & systemd .service.example units
-├── docs/protocol.md                # Byte-level protocol deep dive (MPEG-TS, TPAP, binary WS)
-└── scripts/privacy-audit.mjs       # Automated secret / private IP / tailnet / MAC leak auditor
+│   ├── tapo-c660/                  # Tapo C660 (4K HEVC / 720p H.264 + TPAP PTZ)
+│   ├── tapo-c210/                  # Tapo C210 (2K / SD H.264 + direct ONVIF PTZ)
+│   └── reolink-doorbell/           # Reolink Doorbell PoE (5MP HTTP-FLV + AAC-LC)
+├── hub/                            # Unified Multi-Camera Hub (All + Individual)
+├── deploy/                         # Dockerfile, docker-compose.yml & systemd units
+├── docs/protocol.md                # Byte-level wire protocol deep dive
+└── scripts/privacy-audit.mjs       # Automated secret / IP / tailnet / MAC auditor
 ```
-
----
-
-## Key Engineering Highlights
-
-- **Sub-50 ms LAN Glass-to-Glass WebCodecs:** Pure-Node demuxers push spec-compliant `avcC`/`hvcC` + AVCC/HVCC NAL units over zero-copy RFC 6455 WebSockets straight into browser `VideoDecoder` (`optimizeForLatency: true`) and a rate-adaptive `AudioWorklet` ring buffer.
-- **Instant Warm Catch-Up (`< 1 ms`):** GOP ring buffers deliver video/audio config + latest IDR keyframe to new viewers immediately without waiting for the camera's next keyframe interval.
-- **All-at-Once + Individual Multi-Camera Hub:** View all cameras simultaneously in a responsive Mosaic/Grid wall with per-tile solo audio and live AI detection overlays; click any camera (or press `1`/`2`/`3`) to tear down unwatched grid sockets immediately and open that camera's full native control UI on the same origin.
-- **Zero Idle Footprint:** Multiplexed on-demand camera connections tear down cleanly when the last viewer disconnects or backgrounds the tab (`visibilitychange` / `pagehide`) — ideal for solar/battery cameras and NVR/Frigate coexistence.
-- **Hardened Security Defaults:** Loopback-only (`127.0.0.1`) bind by default, strict `Host` + `Origin` + `Sec-Fetch-Site` + exact `application/json` CSRF checks, path-traversal rejection, bounded request bodies, zero credentials in process `argv`/env, and automatic MAC/secret redaction.
 
 ---
 
@@ -72,13 +106,13 @@ ip-cameras-low-latency/
 ### Requirements
 
 - **Node.js >= 22** (zero npm runtime dependencies)
-- **FFmpeg** on `PATH` (for standalone JPEG snapshots, offline test fixtures, and optional go2rtc publishing)
-- **Python >= 3.11** with `pytapo>=3.4.43` and `requests>=2.31` *(optional — only needed for Tapo C660 direct port-443 TPAP PTZ)*
+- **FFmpeg** on `PATH` (standalone JPEG snapshots, offline test fixtures, optional go2rtc publishing)
+- **Python >= 3.11** *(optional — only required for Tapo C660 port-443 TPAP PTZ: `pytapo>=3.4.43`, `requests>=2.31`)*
 
-### Configure & Run
+### Run Locally
 
 ```bash
-# 1. Copy example config and fill in your camera credentials
+# 1. Configure your camera(s)
 cp .env.example .env
 chmod 600 .env
 
@@ -87,39 +121,41 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 
 # 3. Start any camera viewer(s) and the unified Multi-Camera Hub
-npm run start:c660     # Tapo C660              -> http://127.0.0.1:8865/
-npm run start:reolink  # Reolink Doorbell PoE   -> http://127.0.0.1:8866/
-npm run start:c210     # Tapo C210              -> http://127.0.0.1:8867/
-npm run start:hub      # Unified Cameras Hub    -> http://127.0.0.1:8868/
+npm run start:c660     # Tapo C660            -> http://127.0.0.1:8865/
+npm run start:reolink  # Reolink Doorbell PoE -> http://127.0.0.1:8866/
+npm run start:c210     # Tapo C210            -> http://127.0.0.1:8867/
+npm run start:hub      # Unified Cameras Hub  -> http://127.0.0.1:8868/
 ```
 
-Open `http://127.0.0.1:8868/` for the unified All-at-Once + Individual hub (or any individual viewer port directly).
+Open **`http://127.0.0.1:8868/`** to see all cameras at once and click any tile (or press `1`/`2`/`3`) to open its full native control UI.
 
-> **Tip (HEVC WebCodecs support):** Safari (macOS/iOS) and Chrome/Edge with hardware HEVC decode play Tapo C660 **4K Ultra** natively. Browsers without HEVC decode automatically fall back to **720p H.264 WebCodecs**.
+> **HEVC note:** Safari (macOS/iOS) and Chrome/Edge with hardware HEVC decode play Tapo C660 **4K Ultra** natively; browsers without HEVC decode automatically fall back to **720p H.264 WebCodecs**.
 
-### Controls & Shortcuts
+---
+
+<details>
+<summary><strong>Controls, Shortcuts & Deployment (systemd / Docker / Reverse Proxy)</strong></summary>
+
+### Keyboard & Touch Controls
 
 | Context | Input | Action |
 | :--- | :--- | :--- |
 | **Multi-Camera Hub** | `0` / `Esc`, `1` / `2` / `3` | Switch between **All** grid and individual cameras |
 | **Multi-Camera Hub** | `M` / `F` | Mute all audio / toggle fullscreen |
-| **PTZ Cameras (C660 / C210)** | Virtual Joystick / `WASD` / Arrows | Pan & tilt (or 60 fps digital micro-pan + edge-push gimbal when zoomed `> 1.0×`) |
+| **Multi-Camera Hub** | Tap 📌 / Mosaic · Grid / Eco · HD · Max | Pin hero camera / toggle layout / switch stream tier |
+| **PTZ Cameras (C660 / C210)** | Joystick / `WASD` / Arrows | Pan & tilt (or 60 fps digital micro-pan + edge-push gimbal when zoomed `> 1.0×`) |
 | **PTZ Cameras (C660 / C210)** | Double-tap / `+` / `-` / Scroll / Pinch | Aim at point / digital zoom (`1.0×` – `3.0×`) |
 | **PTZ Cameras (C660 / C210)** | `Space` / `STOP` | Immediately halt motor movement and tracking |
 
----
-
-## Deployment
-
 ### systemd
 
-Example units are provided in [`deploy/`](deploy/):
-- [`deploy/tapo-c660-viewer.service.example`](deploy/tapo-c660-viewer.service.example) (`127.0.0.1:8865`)
-- [`deploy/reolink-doorbell-viewer.service.example`](deploy/reolink-doorbell-viewer.service.example) (`127.0.0.1:8866`)
-- [`deploy/tapo-c210-viewer.service.example`](deploy/tapo-c210-viewer.service.example) (`127.0.0.1:8867`)
-- [`deploy/cameras-hub.service.example`](deploy/cameras-hub.service.example) (`127.0.0.1:8868`)
+Ready-to-adapt units live in [`deploy/`](deploy/):
+- [`deploy/tapo-c660-viewer.service.example`](deploy/tapo-c660-viewer.service.example)
+- [`deploy/reolink-doorbell-viewer.service.example`](deploy/reolink-doorbell-viewer.service.example)
+- [`deploy/tapo-c210-viewer.service.example`](deploy/tapo-c210-viewer.service.example)
+- [`deploy/cameras-hub.service.example`](deploy/cameras-hub.service.example)
 
-When exposing behind an HTTPS reverse proxy (Tailscale Serve, Caddy, nginx), set `ALLOWED_ORIGINS=https://your-host.example` in `.env` so Host/Origin checks accept your public origin.
+Behind an HTTPS reverse proxy (Tailscale Serve, Caddy, nginx), set `ALLOWED_ORIGINS=https://your-host.example` in `.env` so Host/Origin/WebSocket checks accept your public origin.
 
 ### Docker Compose
 
@@ -129,21 +165,24 @@ chmod 600 .env
 docker compose -f deploy/docker-compose.yml up -d --build
 ```
 
----
+</details>
 
-## Optional Integrations
+<details>
+<summary><strong>Optional Integrations (Frigate, Home Assistant, go2rtc)</strong></summary>
 
-All external integrations are **disabled by default** and activate only when configured in `.env`:
+All integrations are **off by default** and activate only when configured in `.env`:
 
-- **Frigate Live Detections & Tap-to-Follow / NPU Handoff:** Set `FRIGATE_URL` / `FRIGATE_HTTP` and `FRIGATE_CAMERA` for smoothed bounding boxes, zone overlays, audio alerts, and tap-to-follow.
-- **Home Assistant Controls & PTZ Fallback:** Set `HA_URL` and a Long-Lived Access Token (`HA_TOKEN`) for Tapo hardware auto-track/floodlight/IR toggles, Reolink doorbell controls, and safe pre-dispatch PTZ fallback.
-- **go2rtc WebRTC / MSE Fallback:** Set `GO2RTC_HTTP_URL` (C660/Reolink) or place an isolated `go2rtc` + `go2rtc.yaml` in `cameras/tapo-c210/` (see `go2rtc.yaml.example`).
+- **Frigate (`FRIGATE_URL` / `FRIGATE_HTTP`, `FRIGATE_CAMERA`):** 60 fps smoothed object boxes (`person`, `dog`, `car`, faces), zone overlays, audio alerts, tap-to-follow, and single-step aim + onboard NPU handoff.
+- **Home Assistant (`HA_URL`, `HA_TOKEN`):** Hardware auto-track toggles, floodlight, IR night vision, Reolink doorbell visitor/chime/quick-reply controls, and safe pre-dispatch PTZ fallback.
+- **go2rtc (`GO2RTC_HTTP_URL` or isolated `cameras/tapo-c210/go2rtc.yaml`):** Optional on-demand WebRTC / MSE fallback without ever mutating a shared NVR config.
+
+</details>
 
 ---
 
 ## Verification & Testing
 
-All automated suites run **100% offline** by default using synthetic FFmpeg H.264/HEVC/FLV/fMP4 fixtures and loopback mock servers — **zero LAN packets** are sent unless `--live` is explicitly passed.
+Every test suite runs **100% offline** by default using synthetic FFmpeg H.264/HEVC/FLV/fMP4 fixtures and loopback mock servers — **zero LAN packets** unless `--live` is explicitly passed.
 
 ```bash
 # Syntax check all JS modules, all 4 embedded HTML scripts, and Python daemon
@@ -155,17 +194,21 @@ npm run audit:privacy
 # Run ALL offline test suites (C660 + Tapo C210 + Reolink Doorbell + Multi-Camera Hub)
 npm test
 
-# Or run individual suites (set PLAYWRIGHT_PATH to include headless Chrome WebCodecs E2E):
+# Or run a single module (set PLAYWRIGHT_PATH to include headless Chrome WebCodecs E2E):
 npm run test:c660
 npm run test:c210
 npm run test:reolink
 npm run test:hub
 ```
 
-## Deep Dive
+## Security & Privacy Highlights
 
-Read [`docs/protocol.md`](docs/protocol.md) for byte-level protocol documentation (port-8800 Digest + AES-128-CBC MPEG-TS framing, port-443 TPAP SPAKE2+, and binary WebSocket wire packets).
+- **Loopback-only by default (`127.0.0.1`)** with strict `Host`, `Origin`, `Sec-Fetch-Site`, exact `application/json` `Content-Type`, path-traversal rejection, and bounded bodies.
+- **Zero idle connections:** Multiplexed streams tear down automatically when viewers disconnect or background tabs.
+- **Physical PTZ safety:** Read-only discovery, explicit-action `Stop` verification, camera-side `PT2S` timeout + server deadman fencing, auth circuit breakers, and single-queue hardware auto-track serialization.
+- **Automated leak gate:** `npm run audit:privacy` blocks private IPs, tailnet/Nabu Casa domains, home paths, secret-manager URIs, MACs, tokens, and media captures.
 
-## License
+## Deep Dive & License
 
-[MIT](LICENSE)
+- Wire-level protocol notes: [`docs/protocol.md`](docs/protocol.md)
+- License: [MIT](LICENSE)
