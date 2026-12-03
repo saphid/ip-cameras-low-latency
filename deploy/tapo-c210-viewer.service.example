@@ -1,0 +1,29 @@
+# Example systemd unit for running the Tapo C210 Ultra-Low-Latency Viewer & Direct ONVIF PTZ
+#
+# Install:
+#   sudo cp deploy/tapo-c210-viewer.service.example /etc/systemd/system/tapo-c210-viewer.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now tapo-c210-viewer.service
+
+[Unit]
+Description=Tapo C210 Ultra-Low-Latency 2K WebCodecs Viewer & Direct ONVIF PTZ
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/tapo-c660-low-latency/cameras/tapo-c210
+EnvironmentFile=/opt/tapo-c660-low-latency/.env
+ExecStart=/usr/bin/env node /opt/tapo-c660-low-latency/cameras/tapo-c210/server.mjs
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+MemoryMax=1G
+TasksMax=512
+
+[Install]
+WantedBy=multi-user.target

@@ -87,12 +87,16 @@ const RULES = [
     re: /\b[a-z0-9-]+\.ts\.net\b/gi,
   },
   {
+    name: 'nabu-casa-domain',
+    re: /\b[a-z0-9-]+\.ui\.nabu\.casa\b/gi,
+  },
+  {
     name: 'hardcoded-home-path',
     re: /(?:\/home\/[a-zA-Z0-9._-]+\/|\/Users\/[a-zA-Z0-9._-]+\/)/g,
   },
   {
     name: 'secret-manager-uri',
-    re: new RegExp(`(?:${'op'}://|vault://)`, 'gi'),
+    re: new RegExp(`(?:${'op'}://|vault://|${'op'}-agent\\b)`, 'gi'),
   },
   {
     name: 'mac-address',

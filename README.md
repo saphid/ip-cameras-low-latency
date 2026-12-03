@@ -1,8 +1,15 @@
-# Tapo C660 Ultra-Low-Latency Viewer & Direct TPAP PTZ
+# Tapo & Reolink Ultra-Low-Latency Camera Suite + Multi-Camera Hub
 
-Zero-buffer **4K HEVC / 720p H.264 WebCodecs + 16 kHz AudioWorklet** live viewer and **direct port-443 TPAP SPAKE2+ PTZ controller** for the TP-Link Tapo C660 solar/battery PTZ camera.
+Zero-buffer **WebCodecs + AudioWorklet** live viewers and a **Unified Multi-Camera Hub** (All-at-Once live wall + full native Individual views) built with zero npm runtime dependencies on Node.js >= 22:
 
-Works **100% standalone** (camera-only, zero npm runtime dependencies, no go2rtc, Frigate, or Home Assistant required) — with optional drop-in integrations for **Frigate**, **go2rtc**, and **Home Assistant**.
+| Module | Path | Stream Protocol & Media | Control / Audio | Default Port |
+| :--- | :--- | :--- | :--- | :--- |
+| **Tapo C660** | [`src/`](src/) | Port-8800 AES-128-CBC MPEG-TS (`4K` HEVC / `720p` H.264) | Direct port-443 TPAP SPAKE2+ PTZ (`~15–30 ms`) · `PCMU` 16 kHz | `8865` |
+| **Reolink Doorbell PoE** | [`cameras/reolink-doorbell/`](cameras/reolink-doorbell/) | Direct HTTP-FLV (`5MP` / `896×672` / `640×480` H.264) | Doorbell visitor/AI/safe controls + playback-only MSE · `AAC-LC` 16 kHz | `8866` |
+| **Tapo C210** | [`cameras/tapo-c210/`](cameras/tapo-c210/) | Port-8800 AES-128-CBC MPEG-TS (`2K 2304×1296` / `SD` H.264) | Pure-Node ONVIF port-2020 PTZ (`~8–20 ms`), presets, floodlight, IR · `PCMA` 8 kHz | `8867` |
+| **Multi-Camera Hub** | [`hub/`](hub/) | Same-origin reverse proxy + zero-copy WS tunnel to all viewers | **All-at-Once** Mosaic/Grid WebCodecs wall + **Individual** full native views | `8868` |
+
+Every camera viewer works **100% standalone** (zero go2rtc, Frigate, or Home Assistant required) — with optional drop-in integrations for **Frigate**, **go2rtc**, and **Home Assistant**.
 
 ## Highlights
 
@@ -98,7 +105,20 @@ If deploying behind an HTTPS reverse proxy (Caddy, nginx, etc.), set `ALLOWED_OR
 
 ### systemd
 
-See [`deploy/tapo-c660-viewer.service.example`](deploy/tapo-c660-viewer.service.example).
+Example units are provided in [`deploy/`](deploy/):
+- [`deploy/tapo-c660-viewer.service.example`](deploy/tapo-c660-viewer.service.example) (`127.0.0.1:8865`)
+- [`deploy/reolink-doorbell-viewer.service.example`](deploy/reolink-doorbell-viewer.service.example) (`127.0.0.1:8866`)
+- [`deploy/tapo-c210-viewer.service.example`](deploy/tapo-c210-viewer.service.example) (`127.0.0.1:8867`)
+- [`deploy/cameras-hub.service.example`](deploy/cameras-hub.service.example) (`127.0.0.1:8868` — unified All-at-Once + Individual hub)
+
+### Starting Individual Modules
+
+```bash
+npm run start:c660     # Tapo C660 (127.0.0.1:8865)
+npm run start:reolink  # Reolink Doorbell PoE (127.0.0.1:8866)
+npm run start:c210     # Tapo C210 (127.0.0.1:8867)
+npm run start:hub      # Unified Multi-Camera Hub (127.0.0.1:8868)
+```
 
 ## Optional Integrations
 
@@ -113,14 +133,20 @@ All external integrations are **disabled by default** and activate automatically
 All automated tests run **100% offline** by default using synthetic 720p H.264 High and 4K HEVC Main streams generated via `ffmpeg` plus an encrypted loopback TPAP stub — **zero LAN packets** are sent unless `--live` is explicitly passed.
 
 ```bash
-# Syntax check all JS, embedded index.html module script, and Python daemon
+# Syntax check all JS modules, embedded HTML scripts, and Python daemon
 npm run check
 
 # Automated privacy & secret leak audit
 npm run audit:privacy
 
-# Run full offline test suite (PTZ + TPAP + Raw Stream Hub + Server E2E)
+# Run ALL offline test suites (C660 + Tapo C210 + Reolink Doorbell + Multi-Camera Hub)
 npm test
+
+# Or run individual suites:
+npm run test:c660
+npm run test:c210
+npm run test:reolink
+npm run test:hub
 ```
 
 If Playwright and Chrome/Chromium are installed (or `PLAYWRIGHT_PATH` is set), `npm test` also runs a real headless Chrome E2E pass verifying WebCodecs decoding, AudioWorklet rendering, 1.6× digital micro-pan, binary WS PTZ, staleness detection, and visibility teardown.

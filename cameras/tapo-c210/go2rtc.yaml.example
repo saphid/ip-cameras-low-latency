@@ -1,0 +1,14 @@
+# Optional viewer-owned isolated go2rtc configuration for WebRTC / MSE fallback.
+# Copy to go2rtc.yaml and place a go2rtc binary next to server.mjs if you want
+# WebRTC/MSE fallback in addition to standalone WebCodecs mode.
+api:
+  listen: "127.0.0.1:1985"
+rtsp:
+  listen: "127.0.0.1:8557"
+webrtc:
+  listen: ":8558"
+  candidates:
+    - "192.0.2.100:8558"
+streams:
+  back_deck_2k: []
+  back_deck_sd: []

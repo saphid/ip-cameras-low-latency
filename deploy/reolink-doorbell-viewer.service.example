@@ -1,0 +1,29 @@
+# Example systemd unit for running the Reolink Video Doorbell PoE Ultra-Low-Latency Viewer
+#
+# Install:
+#   sudo cp deploy/reolink-doorbell-viewer.service.example /etc/systemd/system/reolink-doorbell-viewer.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now reolink-doorbell-viewer.service
+
+[Unit]
+Description=Reolink Video Doorbell PoE Ultra-Low-Latency 5MP HTTP-FLV WebCodecs Viewer
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/tapo-c660-low-latency/cameras/reolink-doorbell
+EnvironmentFile=/opt/tapo-c660-low-latency/.env
+ExecStart=/usr/bin/env node /opt/tapo-c660-low-latency/cameras/reolink-doorbell/server.mjs
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+MemoryMax=1G
+TasksMax=512
+
+[Install]
+WantedBy=multi-user.target

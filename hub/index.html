@@ -1,0 +1,1571 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#070a0f">
+<title>Home Cameras</title>
+<link rel="icon" href="./favicon.ico">
+<style>
+  :root {
+    --bg: #070a0f;
+    --surface: #0e141f;
+    --surface-2: #161f2e;
+    --border: rgba(148, 163, 184, 0.16);
+    --border-strong: rgba(148, 163, 184, 0.32);
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --green: #22c55e;
+    --amber: #f59e0b;
+    --red: #ef4444;
+    --topbar-h: 46px;
+  }
+
+  * { box-sizing: border-box; }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    overflow: hidden;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  .app {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    height: 100%;
+    height: 100dvh;
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  /* ===== TOP BAR ===== */
+  .topbar {
+    flex: 0 0 var(--topbar-h);
+    height: var(--topbar-h);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 0 10px;
+    background: rgba(11, 16, 25, 0.92);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    border-bottom: 1px solid var(--border);
+    z-index: 30;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .topbar::-webkit-scrollbar { display: none; }
+
+  .nav-group, .ctrl-group {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+
+  .seg {
+    display: inline-flex;
+    align-items: center;
+    background: rgba(255, 255, 255, 0.045);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 2px;
+    gap: 2px;
+  }
+
+  .tab-btn, .ctrl-btn {
+    appearance: none;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--muted);
+    font: 600 12.5px/1 inherit;
+    padding: 7px 10px;
+    border-radius: 8px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+    transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+    text-decoration: none;
+  }
+
+  .tab-btn:hover, .ctrl-btn:hover {
+    color: var(--text);
+    background: rgba(255, 255, 255, 0.07);
+  }
+
+  .tab-btn.active {
+    background: rgba(56, 189, 248, 0.16);
+    color: #e0f2fe;
+    border-color: rgba(56, 189, 248, 0.42);
+  }
+
+  .ctrl-btn {
+    border-color: var(--border);
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--text);
+    padding: 6px 9px;
+    font-size: 12px;
+  }
+  .ctrl-btn.active {
+    background: rgba(56, 189, 248, 0.18);
+    border-color: rgba(56, 189, 248, 0.45);
+    color: #e0f2fe;
+  }
+  .ctrl-btn.accent {
+    background: rgba(56, 189, 248, 0.14);
+    border-color: rgba(56, 189, 248, 0.35);
+    color: #bae6fd;
+  }
+
+  .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #475569;
+    flex-shrink: 0;
+  }
+  .dot.live { background: var(--green); box-shadow: 0 0 8px rgba(34, 197, 94, 0.7); }
+  .dot.connecting { background: var(--amber); animation: pulse 1.2s infinite; }
+  .dot.err { background: var(--red); }
+
+  .alert-badge {
+    font-size: 10px;
+    font-weight: 700;
+    padding: 2px 5px;
+    border-radius: 999px;
+    background: rgba(245, 158, 11, 0.22);
+    color: #fde68a;
+    border: 1px solid rgba(245, 158, 11, 0.45);
+    display: none;
+  }
+  .alert-badge.visible { display: inline-flex; align-items: center; gap: 3px; }
+  .alert-badge.ring {
+    background: rgba(239, 68, 68, 0.28);
+    color: #fecaca;
+    border-color: rgba(239, 68, 68, 0.65);
+    animation: pulse 0.9s infinite;
+  }
+
+  @keyframes pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.45; }
+  }
+
+  /* ===== MAIN STAGE ===== */
+  .stage {
+    flex: 1 1 auto;
+    min-height: 0;
+    position: relative;
+    overflow: hidden;
+  }
+
+  /* ===== ALL-CAMERAS GRID ===== */
+  .grid-view {
+    width: 100%;
+    height: 100%;
+    padding: 8px;
+    display: grid;
+    gap: 8px;
+    overflow-y: auto;
+  }
+
+  /* Desktop Mosaic: 4:3 Hero left + two 16:9 tiles stacked snugly on right (~90% screen fill) */
+  .grid-view.layout-mosaic {
+    grid-template-columns: minmax(0, 1.05fr) minmax(0, 1.05fr);
+    grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
+    grid-auto-flow: dense;
+  }
+  .grid-view.layout-mosaic .cam-tile.hero {
+    grid-column: 1;
+    grid-row: 1 / span 2;
+  }
+
+  /* Equal Grid: 3-up on wide desktop, 2x2 on medium */
+  .grid-view.layout-equal {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-rows: minmax(0, 1fr);
+    align-items: center;
+  }
+
+  @media (max-width: 1180px) {
+    .grid-view.layout-equal {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      grid-template-rows: repeat(2, minmax(0, 1fr));
+      align-items: stretch;
+    }
+  }
+
+  @media (max-width: 820px) {
+    .grid-view.layout-mosaic,
+    .grid-view.layout-equal {
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-rows: none;
+      grid-auto-rows: minmax(220px, auto);
+      padding: 6px;
+      gap: 6px;
+    }
+    .grid-view.layout-mosaic .cam-tile.hero {
+      grid-column: auto;
+      grid-row: auto;
+    }
+    .cam-tile {
+      aspect-ratio: 16 / 9;
+    }
+    .cam-tile[data-cam="front-door"] {
+      aspect-ratio: 4 / 3;
+    }
+  }
+
+  .cam-tile {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    min-height: 0;
+    background: #05070b;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    overflow: hidden;
+    cursor: pointer;
+    transition: border-color 150ms ease, box-shadow 150ms ease;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .cam-tile:hover {
+    border-color: rgba(56, 189, 248, 0.55);
+  }
+
+  .cam-tile.has-alert {
+    border-color: rgba(245, 158, 11, 0.72);
+    box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.25) inset;
+  }
+
+  .cam-tile.has-ring {
+    border-color: rgba(239, 68, 68, 0.9);
+    box-shadow: 0 0 18px rgba(239, 68, 68, 0.35);
+  }
+
+  .cam-canvas-wrap {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #000;
+  }
+
+  .cam-canvas {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    display: block;
+  }
+
+  .cam-overlay-svg {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+  }
+
+  .cam-placeholder {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    color: var(--muted);
+    font-size: 13px;
+    background: radial-gradient(circle at center, #0e1624 0%, #05070b 75%);
+    pointer-events: none;
+    transition: opacity 180ms ease;
+  }
+  .cam-placeholder.hidden { opacity: 0; }
+
+  .spinner {
+    width: 22px;
+    height: 22px;
+    border: 2.5px solid rgba(148, 163, 184, 0.2);
+    border-top-color: var(--accent);
+    border-radius: 50%;
+    animation: spin 0.8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  /* Tile HUD */
+  .tile-top {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    padding: 9px 10px 24px;
+    background: linear-gradient(to bottom, rgba(4, 7, 12, 0.82) 0%, rgba(4, 7, 12, 0.38) 60%, transparent 100%);
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px;
+    pointer-events: none;
+    z-index: 5;
+  }
+
+  .tile-id {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+  }
+
+  .tile-title-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .tile-name {
+    font-size: 13.5px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    color: #fff;
+    text-shadow: 0 1px 4px rgba(0, 0, 0, 0.7);
+  }
+
+  .tile-stats {
+    font-size: 11px;
+    font-weight: 500;
+    color: rgba(226, 232, 240, 0.82);
+    font-variant-numeric: tabular-nums;
+    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.8);
+  }
+
+  .tile-actions {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    pointer-events: auto;
+  }
+
+  .icon-btn {
+    appearance: none;
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    background: rgba(10, 15, 24, 0.72);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    color: #e2e8f0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    font-size: 13px;
+    transition: background 120ms ease, border-color 120ms ease, transform 90ms ease;
+  }
+  .icon-btn:hover {
+    background: rgba(30, 41, 59, 0.9);
+    border-color: rgba(56, 189, 248, 0.55);
+  }
+  .icon-btn:active { transform: scale(0.94); }
+  .icon-btn.active {
+    background: rgba(34, 197, 94, 0.24);
+    border-color: rgba(34, 197, 94, 0.7);
+    color: #bbf7d0;
+  }
+
+  .tile-bottom {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    padding: 20px 10px 8px;
+    background: linear-gradient(to top, rgba(4, 7, 12, 0.78) 0%, transparent 100%);
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 8px;
+    pointer-events: none;
+    z-index: 5;
+  }
+
+  .tile-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+
+  .chip {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 7px;
+    border-radius: 999px;
+    background: rgba(15, 23, 42, 0.8);
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    color: #e2e8f0;
+    backdrop-filter: blur(6px);
+  }
+  .chip.person { background: rgba(56, 189, 248, 0.22); border-color: rgba(56, 189, 248, 0.55); color: #e0f2fe; }
+  .chip.dog { background: rgba(34, 197, 94, 0.22); border-color: rgba(34, 197, 94, 0.55); color: #dcfce7; }
+  .chip.car { background: rgba(168, 85, 247, 0.22); border-color: rgba(168, 85, 247, 0.55); color: #f3e8ff; }
+  .chip.ring { background: rgba(239, 68, 68, 0.34); border-color: rgba(239, 68, 68, 0.85); color: #fee2e2; animation: pulse 0.8s infinite; }
+  .chip.audio { background: rgba(245, 158, 11, 0.24); border-color: rgba(245, 158, 11, 0.6); color: #fef3c7; }
+
+  .tile-hint {
+    font-size: 10.5px;
+    color: rgba(148, 163, 184, 0.8);
+    opacity: 0;
+    transition: opacity 150ms ease;
+  }
+  .cam-tile:hover .tile-hint { opacity: 1; }
+
+  /* ===== INDIVIDUAL SOLO VIEW ===== */
+  .solo-view {
+    position: absolute;
+    inset: 0;
+    background: #000;
+    display: none;
+  }
+  .solo-view.active { display: block; }
+
+  .solo-frame {
+    width: 100%;
+    height: 100%;
+    border: 0;
+    display: block;
+    background: #000;
+  }
+
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="nav-group">
+      <div class="seg" role="tablist" aria-label="Camera views">
+        <button class="tab-btn active" id="tab-all" data-view="all" role="tab" aria-selected="true" title="All cameras (0 or Esc)">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6">
+            <rect x="1.5" y="1.5" width="5.5" height="5.5" rx="1.2"/>
+            <rect x="9" y="1.5" width="5.5" height="5.5" rx="1.2"/>
+            <rect x="1.5" y="9" width="5.5" height="5.5" rx="1.2"/>
+            <rect x="9" y="9" width="5.5" height="5.5" rx="1.2"/>
+          </svg>
+          <span>All</span>
+        </button>
+        <button class="tab-btn" id="tab-front-door" data-view="front-door" role="tab" aria-selected="false" title="Front Door (1)">
+          <span class="dot" id="nav-dot-front-door"></span>
+          <span>Front Door</span>
+          <span class="alert-badge" id="nav-alert-front-door"></span>
+        </button>
+        <button class="tab-btn" id="tab-tapo-c660" data-view="tapo-c660" role="tab" aria-selected="false" title="Tapo C660 (2)">
+          <span class="dot" id="nav-dot-tapo-c660"></span>
+          <span>Tapo C660</span>
+          <span class="alert-badge" id="nav-alert-tapo-c660"></span>
+        </button>
+        <button class="tab-btn" id="tab-back-deck" data-view="back-deck" role="tab" aria-selected="false" title="Tapo C210 (3)">
+          <span class="dot" id="nav-dot-back-deck"></span>
+          <span>Tapo C210</span>
+          <span class="alert-badge" id="nav-alert-back-deck"></span>
+        </button>
+      </div>
+    </div>
+
+    <div class="ctrl-group" id="grid-controls">
+      <div class="seg" aria-label="Grid layout">
+        <button class="tab-btn active" id="btn-layout-mosaic" title="Mosaic layout (1 large + 2 side)">Mosaic</button>
+        <button class="tab-btn" id="btn-layout-equal" title="Equal grid layout">Grid</button>
+      </div>
+      <div class="seg" aria-label="Stream quality">
+        <button class="tab-btn" id="btn-q-eco" data-q="eco" title="Lowest bandwidth sub-streams">Eco</button>
+        <button class="tab-btn active" id="btn-q-balanced" data-q="balanced" title="Crisp low-latency H.264">HD</button>
+        <button class="tab-btn" id="btn-q-max" data-q="max" title="Maximum native resolution (4K/5MP/2K)">Max</button>
+      </div>
+      <button class="ctrl-btn" id="btn-mute-all" title="Mute all audio (M)">🔇</button>
+      <button class="ctrl-btn" id="btn-fs-grid" title="Fullscreen (F)">⛶</button>
+    </div>
+
+    <div class="ctrl-group hidden" id="solo-controls">
+      <button class="ctrl-btn accent" id="btn-back-all" title="Back to all cameras (Esc)">← All</button>
+      <button class="ctrl-btn" id="btn-prev-cam" title="Previous camera">‹</button>
+      <button class="ctrl-btn" id="btn-next-cam" title="Next camera">›</button>
+      <a class="ctrl-btn" id="btn-open-standalone" target="_blank" rel="noopener" title="Open standalone viewer in new tab">Open ↗</a>
+      <button class="ctrl-btn" id="btn-fs-solo" title="Fullscreen (F)">⛶</button>
+    </div>
+  </header>
+
+  <main class="stage">
+    <section class="grid-view layout-mosaic" id="grid-view" aria-label="All cameras grid"></section>
+    <section class="solo-view" id="solo-view" aria-label="Individual camera viewer"></section>
+  </main>
+</div>
+
+<script>
+(() => {
+  'use strict';
+
+  /* ==================== CAMERA DEFINITIONS ==================== */
+  const CAMERAS = [
+    {
+      id: 'front-door',
+      name: 'Front Door',
+      subtitle: 'Reolink PoE · 5MP',
+      aspect: '4 / 3',
+      audioCodec: 'aac',
+      streams: { balanced: 'ext', max: 'main', eco: 'sub', fallback: 'sub' },
+      standaloneUrl: './cam/front-door/',
+    },
+    {
+      id: 'tapo-c660',
+      name: 'Tapo C660',
+      subtitle: 'Tapo C660 · 4K PTZ',
+      aspect: '16 / 9',
+      audioCodec: 'pcmu',
+      streams: { balanced: '720p', max: '4k', eco: '720p', fallback: '720p' },
+      standaloneUrl: './cam/tapo-c660/',
+    },
+    {
+      id: 'back-deck',
+      name: 'Tapo C210',
+      subtitle: 'Tapo C210 · 2K PTZ',
+      aspect: '16 / 9',
+      audioCodec: 'pcma',
+      streams: { balanced: '2k', max: '2k', eco: 'sd', fallback: 'sd' },
+      standaloneUrl: './cam/back-deck/',
+    },
+  ];
+  const CAMERA_MAP = new Map(CAMERAS.map((c) => [c.id, c]));
+
+  /* ==================== SHARED AUDIO ENGINE (PCMU + PCMA + AAC) ==================== */
+  const MULAW_TABLE = new Float32Array(256);
+  for (let i = 0; i < 256; i++) {
+    const u = (~i) & 0xff;
+    const sign = u & 0x80;
+    const exp = (u >> 4) & 0x07;
+    const mant = u & 0x0f;
+    let t = ((mant << 3) + 0x84) << exp;
+    t -= 0x84;
+    MULAW_TABLE[i] = (sign ? -t : t) / 32768;
+  }
+
+  const ALAW_TABLE = new Float32Array(256);
+  for (let i = 0; i < 256; i++) {
+    const v = i ^ 0x55;
+    let t = (v & 0x0f) << 4;
+    const seg = (v & 0x70) >> 4;
+    if (seg === 0) t += 8;
+    else if (seg === 1) t += 0x108;
+    else t = (t + 0x108) << (seg - 1);
+    ALAW_TABLE[i] = ((v & 0x80) ? t : -t) / 32768;
+  }
+
+  const AUDIO_WORKLET_SRC = `
+    class HubPcmRingProcessor extends AudioWorkletProcessor {
+      constructor() {
+        super();
+        this.cap = 32768;
+        this.ring = new Float32Array(this.cap);
+        this.rIdx = 0;
+        this.wIdx = 0;
+        this.avail = 0;
+        this.inRate = 16000;
+        this.phase = 0;
+        this.lastSample = 0;
+        this.maxCap = 3520;
+        this.trimTarget = 1440;
+        this.port.onmessage = (ev) => {
+          const d = ev.data;
+          if (!d) return;
+          if (d.type === 'reset') {
+            this.rIdx = this.wIdx = this.avail = this.phase = this.lastSample = 0;
+            return;
+          }
+          if (!d.samples) return;
+          if (d.rate && d.rate !== this.inRate) {
+            this.inRate = d.rate;
+            this.maxCap = Math.min(this.cap - 1024, Math.max(1600, Math.round(this.inRate * 0.24)));
+            this.trimTarget = Math.min(this.maxCap - 512, Math.max(800, Math.round(this.inRate * 0.10)));
+          }
+          const s = d.samples;
+          for (let i = 0; i < s.length; i++) {
+            this.ring[this.wIdx] = s[i];
+            this.wIdx = (this.wIdx + 1) & (this.cap - 1);
+          }
+          this.avail += s.length;
+          if (this.avail > this.maxCap) {
+            const drop = this.avail - this.trimTarget;
+            this.rIdx = (this.rIdx + drop) & (this.cap - 1);
+            this.avail = this.trimTarget;
+            this.phase = 0;
+          }
+        };
+      }
+      process(_inputs, outputs) {
+        const out = outputs[0]?.[0];
+        if (!out) return true;
+        const step = this.inRate / sampleRate;
+        for (let i = 0; i < out.length; i++) {
+          while (this.phase >= 1 && this.avail > 0) {
+            this.lastSample = this.ring[this.rIdx];
+            this.rIdx = (this.rIdx + 1) & (this.cap - 1);
+            this.avail--;
+            this.phase -= 1;
+          }
+          if (this.avail > 0) {
+            const next = this.ring[this.rIdx];
+            out[i] = this.lastSample + (next - this.lastSample) * this.phase;
+            this.phase += step;
+          } else {
+            this.lastSample *= 0.96;
+            out[i] = this.lastSample;
+          }
+        }
+        return true;
+      }
+    }
+    registerProcessor('hub-pcm-ring', HubPcmRingProcessor);
+  `;
+
+  class SharedAudioPlayer {
+    constructor() {
+      this.ctx = null;
+      this.worklet = null;
+      this.ready = false;
+      this.initPromise = null;
+      this.activeCamId = null;
+    }
+
+    async ensureReady() {
+      if (this.ready && this.ctx) {
+        if (this.ctx.state === 'suspended') await this.ctx.resume().catch(() => {});
+        return true;
+      }
+      if (!this.initPromise) {
+        this.initPromise = (async () => {
+          const AC = window.AudioContext || window.webkitAudioContext;
+          if (!AC) return false;
+          this.ctx = new AC({ latencyHint: 'interactive' });
+          if (this.ctx.state === 'suspended') {
+            await this.ctx.resume().catch(() => {});
+          }
+          if (this.ctx.audioWorklet) {
+            const blob = new Blob([AUDIO_WORKLET_SRC], { type: 'application/javascript' });
+            const url = URL.createObjectURL(blob);
+            try {
+              await this.ctx.audioWorklet.addModule(url);
+              this.worklet = new AudioWorkletNode(this.ctx, 'hub-pcm-ring');
+              this.worklet.connect(this.ctx.destination);
+              this.ready = true;
+            } finally {
+              URL.revokeObjectURL(url);
+            }
+          }
+          return this.ready;
+        })().catch(() => {
+          this.initPromise = null;
+          return false;
+        });
+      }
+      return this.initPromise;
+    }
+
+    setSolo(camId) {
+      this.activeCamId = camId;
+      if (this.worklet) {
+        this.worklet.port.postMessage({ type: 'reset' });
+      }
+      if (camId) {
+        this.ensureReady();
+      }
+    }
+
+    pushFloat32(camId, samples, sampleRate) {
+      if (this.activeCamId !== camId || !this.ready || !this.worklet) return;
+      this.worklet.port.postMessage({ samples, rate: sampleRate }, [samples.buffer]);
+    }
+  }
+
+  const audioPlayer = new SharedAudioPlayer();
+
+  function wsUrlFor(relPath) {
+    const u = new URL(relPath, location.href);
+    u.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    return u.toString();
+  }
+
+  function decodeG711(bytes, table) {
+    const out = new Float32Array(bytes.length);
+    for (let i = 0; i < bytes.length; i++) out[i] = table[bytes[i]];
+    return out;
+  }
+
+  /* ==================== LIVE TILE CONTROLLER ==================== */
+  class LiveCamTile {
+    constructor(cam, onSelectSolo, onPinHero) {
+      this.cam = cam;
+      this.onSelectSolo = onSelectSolo;
+      this.onPinHero = onPinHero;
+
+      this.active = false;
+      this.quality = 'balanced';
+      this.forcedFallback = false;
+
+      this.ws = null;
+      this.reconnectTimer = null;
+      this.reconnectDelayMs = 900;
+      this.pingTimer = null;
+      this.wsGen = 0;
+
+      this.vDec = null;
+      this.lastVideoCfg = null;
+      this.aDec = null;
+      this.audioDecGen = 0;
+      this.aacConfig = null;
+      this.gotVideoConfig = false;
+      this.waitingKey = true;
+      this.pendingFrame = null;
+      this.rafId = null;
+
+      this.width = 0;
+      this.height = 0;
+      this.frameTimes = [];
+      this.lastLatencyMs = null;
+      this.framesDrawn = 0;
+      this.connFramesDrawn = 0;
+      this.decodeErrors = 0;
+      this.lastObjects = [];
+      this.lastAlerts = [];
+      this.ringing = false;
+
+      this.el = this._buildDom();
+      this.wrapEl = this.el.querySelector('.cam-canvas-wrap');
+      this.canvas = this.el.querySelector('.cam-canvas');
+      this.ctx2d = this.canvas.getContext('2d', { alpha: false, desynchronized: true });
+      this.svgEl = this.el.querySelector('.cam-overlay-svg');
+      this.placeholderEl = this.el.querySelector('.cam-placeholder');
+      this.placeholderTextEl = this.el.querySelector('.cam-placeholder-text');
+      this.dotEl = this.el.querySelector('.tile-dot');
+      this.statsEl = this.el.querySelector('.tile-stats');
+      this.chipsEl = this.el.querySelector('.tile-chips');
+      this.audioBtn = this.el.querySelector('.btn-audio');
+      this.navDot = document.getElementById(`nav-dot-${cam.id}`);
+      this.navAlert = document.getElementById(`nav-alert-${cam.id}`);
+
+      if (typeof ResizeObserver === 'function') {
+        this._ro = new ResizeObserver(() => this._syncOverlayBounds());
+        this._ro.observe(this.wrapEl);
+      }
+    }
+
+    _syncOverlayBounds() {
+      if (!this.width || !this.height || !this.wrapEl) return;
+      const cw = this.wrapEl.clientWidth;
+      const ch = this.wrapEl.clientHeight;
+      if (!cw || !ch) return;
+      const vidAspect = this.width / this.height;
+      const boxAspect = cw / ch;
+      let rw, rh, rx, ry;
+      if (boxAspect > vidAspect) {
+        rh = ch;
+        rw = ch * vidAspect;
+        rx = (cw - rw) / 2;
+        ry = 0;
+      } else {
+        rw = cw;
+        rh = cw / vidAspect;
+        rx = 0;
+        ry = (ch - rh) / 2;
+      }
+      this.svgEl.style.left = `${rx}px`;
+      this.svgEl.style.top = `${ry}px`;
+      this.svgEl.style.width = `${rw}px`;
+      this.svgEl.style.height = `${rh}px`;
+    }
+
+    _buildDom() {
+      const el = document.createElement('article');
+      el.className = 'cam-tile';
+      el.dataset.cam = this.cam.id;
+      el.innerHTML = `
+        <div class="cam-canvas-wrap">
+          <canvas class="cam-canvas"></canvas>
+          <svg class="cam-overlay-svg" viewBox="0 0 1000 1000" preserveAspectRatio="none"></svg>
+          <div class="cam-placeholder">
+            <div class="spinner"></div>
+            <div class="cam-placeholder-text">Connecting ${this.cam.name}…</div>
+          </div>
+        </div>
+        <div class="tile-top">
+          <div class="tile-id">
+            <div class="tile-title-row">
+              <span class="dot tile-dot connecting"></span>
+              <span class="tile-name">${this.cam.name}</span>
+            </div>
+            <div class="tile-stats">${this.cam.subtitle}</div>
+          </div>
+          <div class="tile-actions">
+            <button class="icon-btn btn-audio" title="Listen to ${this.cam.name}">🔇</button>
+            <button class="icon-btn btn-pin" title="Make large in Mosaic">📌</button>
+            <button class="icon-btn btn-snap" title="Save live snapshot">📷</button>
+            <button class="icon-btn btn-solo" title="Open ${this.cam.name} full controls">⤢</button>
+          </div>
+        </div>
+        <div class="tile-bottom">
+          <div class="tile-chips"></div>
+          <div class="tile-hint">Click for full controls</div>
+        </div>
+      `;
+
+      // Clicking tile opens Individual view
+      el.addEventListener('click', (ev) => {
+        if (ev.target.closest('.tile-actions')) return;
+        this.onSelectSolo(this.cam.id);
+      });
+
+      el.querySelector('.btn-audio').addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        toggleTileAudio(this.cam.id);
+      });
+
+      el.querySelector('.btn-pin').addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        this.onPinHero(this.cam.id);
+      });
+
+      el.querySelector('.btn-snap').addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        window.open(`./cam/${this.cam.id}/snapshot.jpg?t=${Date.now()}`, '_blank', 'noopener');
+      });
+
+      el.querySelector('.btn-solo').addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        this.onSelectSolo(this.cam.id);
+      });
+
+      return el;
+    }
+
+    setAudioState(isSolo) {
+      this.audioBtn.classList.toggle('active', isSolo);
+      this.audioBtn.textContent = isSolo ? '🔊' : '🔇';
+      if (!isSolo) {
+        this._closeAudioDecoder();
+      } else if (this.cam.audioCodec === 'aac' && this.aacConfig) {
+        this._configureAacDecoder(this.aacConfig);
+      }
+    }
+
+    _setStatusDot(state) {
+      for (const d of [this.dotEl, this.navDot]) {
+        if (!d) continue;
+        d.className = 'dot' + (d === this.dotEl ? ' tile-dot' : '') + (state ? ` ${state}` : '');
+      }
+    }
+
+    streamKey() {
+      if (this.forcedFallback) return this.cam.streams.fallback;
+      return this.cam.streams[this.quality] || this.cam.streams.balanced;
+    }
+
+    start(quality = this.quality) {
+      const changed = quality !== this.quality;
+      this.quality = quality;
+      if (changed) this.forcedFallback = false;
+      if (this.active && !changed && this.ws && this.ws.readyState <= WebSocket.OPEN) return;
+      this.stop();
+      this.active = true;
+      this._connect();
+    }
+
+    _teardownConnection() {
+      this.wsGen++;
+      if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
+      if (this.pingTimer) { clearInterval(this.pingTimer); this.pingTimer = null; }
+      if (this.ws) {
+        try { this.ws.close(1000, 'paused'); } catch {}
+        this.ws = null;
+      }
+      this._closeDecoders();
+      this.lastVideoCfg = null;
+      if (this.pendingFrame) {
+        try { this.pendingFrame.close(); } catch {}
+        this.pendingFrame = null;
+      }
+      if (this.rafId) { cancelAnimationFrame(this.rafId); this.rafId = null; }
+      this.gotVideoConfig = false;
+      this.waitingKey = true;
+      this.connFramesDrawn = 0;
+      this.frameTimes = [];
+    }
+
+    stop() {
+      this.active = false;
+      this._teardownConnection();
+      this._setStatusDot('');
+    }
+
+    _closeAudioDecoder() {
+      this.audioDecGen++;
+      if (this.aDec) {
+        try { this.aDec.close(); } catch {}
+        this.aDec = null;
+      }
+    }
+
+    _closeDecoders() {
+      if (this.vDec) {
+        try { this.vDec.close(); } catch {}
+        this.vDec = null;
+      }
+      this._closeAudioDecoder();
+    }
+
+    _connect() {
+      if (!this.active || document.hidden) return;
+      // R1: Always tear down any existing socket/decoders before opening a new connection
+      this._teardownConnection();
+      const gen = this.wsGen;
+      const key = this.streamKey();
+      this._setStatusDot('connecting');
+      this.placeholderEl.classList.remove('hidden');
+      this.placeholderTextEl.textContent = `Connecting ${this.cam.name} (${key})…`;
+
+      const sock = new WebSocket(wsUrlFor(`./cam/${this.cam.id}/api/raw-ws?stream=${encodeURIComponent(key)}`));
+      sock.binaryType = 'arraybuffer';
+      this.ws = sock;
+
+      sock.onopen = () => {
+        if (gen !== this.wsGen) { sock.close(); return; }
+        this.reconnectDelayMs = 900;
+        if (this.pingTimer) clearInterval(this.pingTimer);
+        this.pingTimer = setInterval(() => {
+          if (sock.readyState === WebSocket.OPEN) {
+            try { sock.send(JSON.stringify({ type: 'ping', t: Date.now() })); } catch {}
+          }
+        }, 5000);
+      };
+
+      sock.onmessage = (ev) => {
+        if (gen !== this.wsGen) return;
+        if (typeof ev.data === 'string') {
+          this._onJsonMessage(ev.data);
+          return;
+        }
+        this._onBinaryPacket(new Uint8Array(ev.data), gen);
+      };
+
+      sock.onerror = () => {
+        if (gen !== this.wsGen) return;
+        this._setStatusDot('err');
+      };
+
+      sock.onclose = () => {
+        if (gen !== this.wsGen) return;
+        if (this.pingTimer) { clearInterval(this.pingTimer); this.pingTimer = null; }
+        this.ws = null;
+        this._closeDecoders();
+        if (!this.active || document.hidden) return;
+        this._setStatusDot('connecting');
+        this.placeholderEl.classList.remove('hidden');
+        this.placeholderTextEl.textContent = `Reconnecting ${this.cam.name}…`;
+        const delay = this.reconnectDelayMs;
+        this.reconnectDelayMs = Math.min(4000, Math.round(this.reconnectDelayMs * 1.5));
+        this.reconnectTimer = setTimeout(() => {
+          this.reconnectTimer = null;
+          this._connect();
+        }, delay);
+      };
+    }
+
+    _onJsonMessage(raw) {
+      let msg;
+      try { msg = JSON.parse(raw); } catch { return; }
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'tracker' && msg.state) {
+        this._updateOverlay(msg.state.objects || [], msg.state.audioAlerts || [], false);
+      } else if (msg.type === 'state' && msg.state) {
+        const db = msg.state.doorbell || {};
+        const alerts = Array.isArray(db.activeSounds) ? [...db.activeSounds] : [];
+        this._updateOverlay(msg.state.objects || [], alerts, Boolean(db.visitor));
+      }
+    }
+
+    _updateOverlay(objects, audioAlerts, ringing) {
+      this.lastObjects = Array.isArray(objects) ? objects : [];
+      this.lastAlerts = Array.isArray(audioAlerts) ? audioAlerts : [];
+      this.ringing = Boolean(ringing);
+
+      // Update SVG detection boxes
+      const rects = [];
+      for (const obj of this.lastObjects) {
+        const b = obj.box;
+        if (!Array.isArray(b) || b.length < 4) continue;
+        const x = Math.max(0, Math.min(1, b[0])) * 1000;
+        const y = Math.max(0, Math.min(1, b[1])) * 1000;
+        const w = Math.max(0, Math.min(1, b[2])) * 1000;
+        const h = Math.max(0, Math.min(1, b[3])) * 1000;
+        const color = obj.label === 'person' ? '#38bdf8' : obj.label === 'dog' ? '#22c55e' : '#c084fc';
+        rects.push(`<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${w.toFixed(1)}" height="${h.toFixed(1)}" fill="none" stroke="${color}" stroke-width="4" rx="8" vector-effect="non-scaling-stroke"/>`);
+      }
+      this.svgEl.innerHTML = rects.join('');
+
+      // Update chips & nav alert badges
+      const chips = [];
+      let topNavText = '';
+      if (this.ringing) {
+        chips.push('<span class="chip ring">🔔 Doorbell</span>');
+        topNavText = '🔔';
+      }
+      const seenLabels = new Set();
+      for (const obj of this.lastObjects) {
+        const name = obj.sub_label || obj.label;
+        if (!name || seenLabels.has(name)) continue;
+        seenLabels.add(name);
+        const cls = obj.label === 'person' ? 'person' : obj.label === 'dog' ? 'dog' : obj.label === 'car' ? 'car' : '';
+        const icon = obj.label === 'person' ? '👤' : obj.label === 'dog' ? '🐶' : obj.label === 'car' ? '🚗' : '•';
+        chips.push(`<span class="chip ${cls}">${icon} ${escapeHtml(name)}</span>`);
+        if (!topNavText) topNavText = icon;
+      }
+      for (const a of this.lastAlerts.slice(0, 2)) {
+        chips.push(`<span class="chip audio">🔊 ${escapeHtml(a)}</span>`);
+      }
+      this.chipsEl.innerHTML = chips.join('');
+
+      this.el.classList.toggle('has-ring', this.ringing);
+      this.el.classList.toggle('has-alert', !this.ringing && (this.lastObjects.length > 0 || this.lastAlerts.length > 0));
+
+      if (this.navAlert) {
+        this.navAlert.textContent = topNavText;
+        this.navAlert.classList.toggle('visible', Boolean(topNavText));
+        this.navAlert.classList.toggle('ring', this.ringing);
+      }
+    }
+
+    async _configureVideo(width, height, codecString, descBytes, gen) {
+      if (typeof VideoDecoder !== 'function') {
+        this.placeholderTextEl.textContent = 'WebCodecs unavailable — click tile to open viewer';
+        return;
+      }
+      const cfg = {
+        codec: codecString,
+        codedWidth: width || undefined,
+        codedHeight: height || undefined,
+        description: descBytes && descBytes.length > 0 ? descBytes : undefined,
+        optimizeForLatency: true,
+        hardwareAcceleration: 'prefer-hardware',
+      };
+      let sup = null;
+      try { sup = await VideoDecoder.isConfigSupported(cfg); } catch {}
+      if (gen !== this.wsGen || !this.active) return;
+
+      if (!sup || !sup.supported) {
+        // Try software fallback first, else switch camera to H.264 fallback stream (e.g. C660 4K HEVC -> 720p H.264)
+        const swCfg = { ...cfg, hardwareAcceleration: 'no-preference' };
+        try { sup = await VideoDecoder.isConfigSupported(swCfg); } catch {}
+        if (gen !== this.wsGen || !this.active) return;
+        if (!sup || !sup.supported) {
+          if (!this.forcedFallback && this.streamKey() !== this.cam.streams.fallback) {
+            this.forcedFallback = true;
+            this._connect();
+            return;
+          }
+          this.placeholderTextEl.textContent = `Codec ${codecString} unsupported — click tile`;
+          return;
+        }
+        cfg.hardwareAcceleration = 'no-preference';
+      }
+
+      this.width = width;
+      this.height = height;
+      this.lastVideoCfg = cfg;
+      this.waitingKey = true;
+      this._openVideoDecoder(cfg);
+      this.gotVideoConfig = true;
+    }
+
+    _openVideoDecoder(cfg) {
+      if (this.vDec) {
+        try { this.vDec.close(); } catch {}
+        this.vDec = null;
+      }
+      const dec = new VideoDecoder({
+        output: (frame) => {
+          if (this.pendingFrame) {
+            try { this.pendingFrame.close(); } catch {}
+          }
+          this.pendingFrame = frame;
+          if (!this.rafId) {
+            this.rafId = requestAnimationFrame(() => this._drawPendingFrame());
+          }
+        },
+        error: () => {
+          // R3: Mark decoder closed so next keyframe cleanly recreates it from lastVideoCfg
+          this.decodeErrors++;
+          this.waitingKey = true;
+          if (this.vDec === dec) {
+            try { dec.close(); } catch {}
+            this.vDec = null;
+          }
+        },
+      });
+      dec.configure(cfg);
+      this.vDec = dec;
+    }
+
+    async _configureAacDecoder(cfg) {
+      if (typeof AudioDecoder !== 'function' || !cfg) return;
+      this._closeAudioDecoder();
+      const audioGen = this.audioDecGen;
+      const decCfg = {
+        codec: cfg.codecString || 'mp4a.40.2',
+        sampleRate: cfg.sampleRate || 16000,
+        numberOfChannels: cfg.channels || 1,
+        description: cfg.asc,
+      };
+      try {
+        const sup = await AudioDecoder.isConfigSupported(decCfg);
+        if (!sup?.supported) return;
+      } catch {
+        return;
+      }
+      // R1: Abort if muted, torn down, or reconfigured while support check was pending
+      if (audioGen !== this.audioDecGen || !this.active || audioPlayer.activeCamId !== this.cam.id) return;
+      this.aDec = new AudioDecoder({
+        output: (audioData) => {
+          try {
+            if (audioPlayer.activeCamId === this.cam.id) {
+              const samples = new Float32Array(audioData.numberOfFrames);
+              audioData.copyTo(samples, { planeIndex: 0, format: 'f32-planar' });
+              audioPlayer.pushFloat32(this.cam.id, samples, audioData.sampleRate || cfg.sampleRate || 16000);
+            }
+          } catch {
+            try {
+              const samples = new Float32Array(audioData.numberOfFrames);
+              audioData.copyTo(samples, { planeIndex: 0 });
+              audioPlayer.pushFloat32(this.cam.id, samples, audioData.sampleRate || cfg.sampleRate || 16000);
+            } catch {}
+          } finally {
+            audioData.close();
+          }
+        },
+        error: () => {},
+      });
+      this.aDec.configure(decCfg);
+    }
+
+    _onBinaryPacket(u8, gen) {
+      if (u8.length < 8) return;
+      const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+      const pktType = u8[0];
+
+      if (pktType === 0x01) {
+        // Video config: [0x01][codecId][w:u16][h:u16][codecLen:u16][codecStr][avcC/hvcC]
+        const w = dv.getUint16(2, false);
+        const h = dv.getUint16(4, false);
+        const cLen = dv.getUint16(6, false);
+        if (8 + cLen > u8.length) return;
+        const codecString = new TextDecoder().decode(u8.subarray(8, 8 + cLen));
+        const desc = u8.slice(8 + cLen);
+        this._configureVideo(w, h, codecString, desc, gen);
+        return;
+      }
+
+      if (pktType === 0x02) {
+        // Video frame: [0x02][isKey][ptsUs:u64][serverEpochMs:u64][payload]
+        if (!this.gotVideoConfig || u8.length <= 18) return;
+        const isKey = u8[1] === 1;
+        // R3: If decoder closed after a fatal error, recreate it cleanly on the next keyframe
+        if (!this.vDec || this.vDec.state !== 'configured') {
+          if (!isKey || !this.lastVideoCfg) return;
+          try {
+            this._openVideoDecoder(this.lastVideoCfg);
+          } catch {
+            this.decodeErrors++;
+            return;
+          }
+        }
+        if (this.waitingKey && !isKey) return;
+        // R3: Under backpressure, drop delta AND wait for next keyframe so dependent P-frames aren't corrupted
+        if (!isKey && this.vDec.decodeQueueSize > 3) {
+          this.waitingKey = true;
+          return;
+        }
+        if (isKey) this.waitingKey = false;
+        const ptsUs = Number(dv.getBigUint64(2, false));
+        const srvMs = Number(dv.getBigUint64(10, false));
+        const nowMs = Date.now();
+        if (srvMs > 1_700_000_000_000 && Math.abs(nowMs - srvMs) < 30_000) {
+          this.lastLatencyMs = Math.max(0, nowMs - srvMs);
+        }
+        const payload = u8.subarray(18);
+        try {
+          this.vDec.decode(new EncodedVideoChunk({
+            type: isKey ? 'key' : 'delta',
+            timestamp: ptsUs,
+            data: payload,
+          }));
+        } catch {
+          this.decodeErrors++;
+          this.waitingKey = true;
+          try { this.vDec?.close(); } catch {}
+          this.vDec = null;
+        }
+        return;
+      }
+
+      if (pktType === 0x04) {
+        // Audio config (Front Door AAC-LC): [0x04][codec][sr:u16][ch:u8][0][cLen:u16][codecStr][asc]
+        const sampleRate = dv.getUint16(2, false) || 16000;
+        const channels = u8[4] || 1;
+        const cLen = dv.getUint16(6, false);
+        if (8 + cLen > u8.length) return;
+        const codecString = new TextDecoder().decode(u8.subarray(8, 8 + cLen));
+        const asc = u8.slice(8 + cLen);
+        this.aacConfig = { sampleRate, channels, codecString, asc };
+        if (audioPlayer.activeCamId === this.cam.id) {
+          this._configureAacDecoder(this.aacConfig);
+        }
+        return;
+      }
+
+      if (pktType === 0x03) {
+        // Audio chunk: [0x03][codec][sr:u16][ptsUs:u64][payload]
+        if (audioPlayer.activeCamId !== this.cam.id || u8.length <= 12) return;
+        const sampleRate = dv.getUint16(2, false) || (this.cam.audioCodec === 'pcma' ? 8000 : 16000);
+        const ptsUs = Number(dv.getBigUint64(4, false));
+        const payload = u8.subarray(12);
+
+        if (this.cam.audioCodec === 'pcmu') {
+          audioPlayer.pushFloat32(this.cam.id, decodeG711(payload, MULAW_TABLE), sampleRate);
+        } else if (this.cam.audioCodec === 'pcma') {
+          audioPlayer.pushFloat32(this.cam.id, decodeG711(payload, ALAW_TABLE), sampleRate);
+        } else if (this.cam.audioCodec === 'aac' && this.aDec && this.aDec.state === 'configured') {
+          try {
+            this.aDec.decode(new EncodedAudioChunk({
+              type: 'key',
+              timestamp: ptsUs,
+              data: payload,
+            }));
+          } catch {}
+        }
+      }
+    }
+
+    _drawPendingFrame() {
+      this.rafId = null;
+      const frame = this.pendingFrame;
+      this.pendingFrame = null;
+      if (!frame) return;
+      try {
+        const fw = frame.displayWidth || frame.codedWidth || this.width;
+        const fh = frame.displayHeight || frame.codedHeight || this.height;
+        if (fw > 0 && fh > 0) {
+          if (this.canvas.width !== fw || this.canvas.height !== fh) {
+            this.canvas.width = fw;
+            this.canvas.height = fh;
+            this.width = fw;
+            this.height = fh;
+            this._syncOverlayBounds();
+          }
+          this.ctx2d.drawImage(frame, 0, 0, fw, fh);
+        }
+        this.framesDrawn++;
+        this.connFramesDrawn++;
+        if (this.connFramesDrawn === 1) {
+          this.placeholderEl.classList.add('hidden');
+          this._setStatusDot('live');
+        }
+        const now = performance.now();
+        this.frameTimes.push(now);
+        while (this.frameTimes.length > 0 && now - this.frameTimes[0] > 1000) {
+          this.frameTimes.shift();
+        }
+        if (this.connFramesDrawn === 1 || this.connFramesDrawn % 10 === 0) {
+          const fpsText = this.connFramesDrawn >= 5 ? `${this.frameTimes.length}fps` : 'Live';
+          const lat = this.lastLatencyMs !== null ? ` · ${this.lastLatencyMs}ms` : '';
+          this.statsEl.textContent = `${fw}×${fh} · ${fpsText}${lat}`;
+        }
+      } finally {
+        frame.close();
+      }
+    }
+  }
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  /* ==================== APP STATE & VIEW ORCHESTRATION ==================== */
+  const gridView = document.getElementById('grid-view');
+  const soloView = document.getElementById('solo-view');
+  const gridControls = document.getElementById('grid-controls');
+  const soloControls = document.getElementById('solo-controls');
+  const btnOpenStandalone = document.getElementById('btn-open-standalone');
+  const btnMuteAll = document.getElementById('btn-mute-all');
+
+  let currentView = 'all'; // 'all' | 'front-door' | 'tapo-c660' | 'back-deck'
+  let currentLayout = localStorage.getItem('camerasHubLayout') || 'mosaic';
+  let currentQuality = localStorage.getItem('camerasHubQuality') || 'balanced';
+  let savedHero = localStorage.getItem('camerasHubHero');
+  let heroCamId = CAMERA_MAP.has(savedHero) ? savedHero : 'front-door';
+  let soloFrame = null;
+
+  const tiles = new Map();
+
+  function setHeroCam(camId) {
+    if (!CAMERA_MAP.has(camId)) return;
+    heroCamId = camId;
+    try { localStorage.setItem('camerasHubHero', heroCamId); } catch {}
+    for (const [id, tile] of tiles) {
+      tile.el.classList.toggle('hero', id === heroCamId);
+    }
+  }
+
+  function applyLayout(layout) {
+    currentLayout = layout === 'equal' ? 'equal' : 'mosaic';
+    try { localStorage.setItem('camerasHubLayout', currentLayout); } catch {}
+    gridView.classList.toggle('layout-mosaic', currentLayout === 'mosaic');
+    gridView.classList.toggle('layout-equal', currentLayout === 'equal');
+    document.getElementById('btn-layout-mosaic').classList.toggle('active', currentLayout === 'mosaic');
+    document.getElementById('btn-layout-equal').classList.toggle('active', currentLayout === 'equal');
+  }
+
+  function applyQuality(q, { startStreams = true } = {}) {
+    if (!['eco', 'balanced', 'max'].includes(q)) q = 'balanced';
+    currentQuality = q;
+    try { localStorage.setItem('camerasHubQuality', currentQuality); } catch {}
+    for (const btn of document.querySelectorAll('[data-q]')) {
+      btn.classList.toggle('active', btn.dataset.q === currentQuality);
+    }
+    if (startStreams && currentView === 'all' && !document.hidden) {
+      for (const tile of tiles.values()) {
+        tile.start(currentQuality);
+      }
+    }
+  }
+
+  function toggleTileAudio(camId) {
+    const next = audioPlayer.activeCamId === camId ? null : camId;
+    audioPlayer.setSolo(next);
+    for (const [id, tile] of tiles) {
+      tile.setAudioState(id === next);
+    }
+    btnMuteAll.classList.toggle('active', Boolean(next));
+    btnMuteAll.textContent = next ? '🔊' : '🔇';
+  }
+
+  function destroySoloFrame() {
+    if (soloFrame) {
+      try { soloFrame.src = 'about:blank'; } catch {}
+      soloFrame.remove();
+      soloFrame = null;
+    }
+    soloView.classList.remove('active');
+  }
+
+  function mountSoloFrame(camId) {
+    destroySoloFrame();
+    const cam = CAMERA_MAP.get(camId);
+    if (!cam) return;
+    const frame = document.createElement('iframe');
+    frame.className = 'solo-frame';
+    frame.title = `${cam.name} live camera viewer`;
+    frame.allow = 'autoplay; fullscreen';
+    frame.src = `./cam/${cam.id}/`;
+    soloView.appendChild(frame);
+    soloFrame = frame;
+    soloView.classList.add('active');
+    btnOpenStandalone.href = cam.standaloneUrl;
+  }
+
+  function setView(view, { pushHash = true } = {}) {
+    const target = view === 'all' || CAMERA_MAP.has(view) ? view : 'all';
+    currentView = target;
+
+    // Update topbar tabs & controls
+    for (const btn of document.querySelectorAll('.tab-btn[data-view]')) {
+      const isAct = btn.dataset.view === target;
+      btn.classList.toggle('active', isAct);
+      btn.setAttribute('aria-selected', isAct ? 'true' : 'false');
+    }
+    const isAll = target === 'all';
+    gridControls.classList.toggle('hidden', !isAll);
+    soloControls.classList.toggle('hidden', isAll);
+    gridView.classList.toggle('hidden', !isAll);
+
+    if (pushHash) {
+      const wantHash = `#${target}`;
+      if (location.hash !== wantHash) {
+        try { history.pushState({ view: target }, '', wantHash); } catch {}
+      }
+    }
+
+    if (isAll) {
+      destroySoloFrame();
+      if (!document.hidden) {
+        for (const tile of tiles.values()) {
+          tile.start(currentQuality);
+        }
+      }
+    } else {
+      // Stop ALL grid WebSockets immediately so unwatched cameras stay completely idle!
+      toggleTileAudio(null);
+      for (const [id, tile] of tiles) {
+        tile.stop();
+        if (tile.navAlert) {
+          tile.navAlert.textContent = '';
+          tile.navAlert.classList.remove('visible', 'ring');
+        }
+        if (tile.navDot) {
+          tile.navDot.className = id === target ? 'dot live' : 'dot';
+        }
+      }
+      if (!document.hidden) {
+        mountSoloFrame(target);
+      }
+    }
+  }
+
+  function stepSoloCamera(delta) {
+    if (currentView === 'all') return;
+    const idx = CAMERAS.findIndex((c) => c.id === currentView);
+    if (idx === -1) return;
+    const next = CAMERAS[(idx + delta + CAMERAS.length) % CAMERAS.length];
+    setView(next.id);
+  }
+
+  function toggleFullscreen() {
+    if (!document.fullscreenElement) {
+      document.documentElement.requestFullscreen?.().catch(() => {});
+    } else {
+      document.exitFullscreen?.().catch(() => {});
+    }
+  }
+
+  /* ==================== BUILD TILES & WIRE EVENTS ==================== */
+  for (const cam of CAMERAS) {
+    const tile = new LiveCamTile(
+      cam,
+      (id) => setView(id),
+      (id) => {
+        applyLayout('mosaic');
+        setHeroCam(id);
+      }
+    );
+    tiles.set(cam.id, tile);
+    gridView.appendChild(tile.el);
+  }
+  setHeroCam(heroCamId);
+  applyLayout(currentLayout);
+  // R3: Defer stream startup until initialView is resolved so Individual deep links never open grid sockets
+  applyQuality(currentQuality, { startStreams: false });
+
+  for (const btn of document.querySelectorAll('.tab-btn[data-view]')) {
+    btn.addEventListener('click', () => setView(btn.dataset.view));
+  }
+  document.getElementById('btn-layout-mosaic').addEventListener('click', () => applyLayout('mosaic'));
+  document.getElementById('btn-layout-equal').addEventListener('click', () => applyLayout('equal'));
+  for (const btn of document.querySelectorAll('[data-q]')) {
+    btn.addEventListener('click', () => applyQuality(btn.dataset.q));
+  }
+  btnMuteAll.addEventListener('click', () => toggleTileAudio(null));
+  document.getElementById('btn-back-all').addEventListener('click', () => setView('all'));
+  document.getElementById('btn-prev-cam').addEventListener('click', () => stepSoloCamera(-1));
+  document.getElementById('btn-next-cam').addEventListener('click', () => stepSoloCamera(1));
+  document.getElementById('btn-fs-grid').addEventListener('click', toggleFullscreen);
+  document.getElementById('btn-fs-solo').addEventListener('click', toggleFullscreen);
+
+  window.addEventListener('popstate', () => {
+    const hash = location.hash.replace(/^#/, '');
+    setView(CAMERA_MAP.has(hash) ? hash : 'all', { pushHash: false });
+  });
+
+  window.addEventListener('keydown', (ev) => {
+    if (ev.target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(ev.target.tagName)) return;
+    if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+    if (ev.key === '0' || ev.key === 'Escape') setView('all');
+    else if (ev.key === '1') setView('front-door');
+    else if (ev.key === '2') setView('tapo-c660');
+    else if (ev.key === '3') setView('back-deck');
+    else if (ev.key === 'm' || ev.key === 'M') toggleTileAudio(null);
+    else if (ev.key === 'f' || ev.key === 'F') toggleFullscreen();
+  });
+
+  // Zero idle connections when tab is hidden or page unloads
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      toggleTileAudio(null);
+      for (const tile of tiles.values()) tile.stop();
+      destroySoloFrame();
+    } else {
+      if (currentView === 'all') {
+        for (const tile of tiles.values()) tile.start(currentQuality);
+      } else {
+        mountSoloFrame(currentView);
+      }
+    }
+  });
+
+  window.addEventListener('pagehide', () => {
+    toggleTileAudio(null);
+    for (const tile of tiles.values()) tile.stop();
+    destroySoloFrame();
+  });
+
+  // Expose lightweight read-only diagnostics for automated E2E checks
+  window.__camerasHub = {
+    getState: () => ({
+      view: currentView,
+      layout: currentLayout,
+      quality: currentQuality,
+      heroCamId,
+      audioSolo: audioPlayer.activeCamId,
+      soloIframeSrc: soloFrame ? soloFrame.getAttribute('src') : null,
+      tiles: Object.fromEntries(
+        [...tiles.entries()].map(([id, t]) => [
+          id,
+          {
+            active: t.active,
+            streamKey: t.streamKey(),
+            wsOpen: Boolean(t.ws && t.ws.readyState === WebSocket.OPEN),
+            width: t.width,
+            height: t.height,
+            framesDrawn: t.framesDrawn,
+            connFramesDrawn: t.connFramesDrawn,
+            placeholderHidden: t.placeholderEl.classList.contains('hidden'),
+            decodeErrors: t.decodeErrors,
+            lastLatencyMs: t.lastLatencyMs,
+          },
+        ])
+      ),
+    }),
+    setView,
+    applyQuality,
+    applyLayout,
+  };
+
+  // Boot from URL (?cam=... or #...)
+  const qp = new URLSearchParams(location.search).get('cam');
+  const initialHash = location.hash.replace(/^#/, '');
+  const initialView = CAMERA_MAP.has(qp) ? qp : (CAMERA_MAP.has(initialHash) ? initialHash : 'all');
+  setView(initialView, { pushHash: false });
+})();
+</script>
+</body>
+</html>

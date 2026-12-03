@@ -1,7 +1,7 @@
 {
   "name": "tapo-c660-low-latency",
-  "version": "1.0.0",
-  "description": "Ultra-low-latency Tapo C660 4K HEVC / 720p H.264 WebCodecs + AudioWorklet viewer with direct port-443 TPAP SPAKE2+ PTZ and 60fps 4K digital micro-pan",
+  "version": "2.0.0",
+  "description": "Ultra-low-latency WebCodecs + AudioWorklet camera suite: Tapo C660 (4K HEVC + TPAP PTZ), Tapo C210 (2K H.264 + direct ONVIF PTZ), Reolink Doorbell PoE (5MP HTTP-FLV + AAC-LC), and Unified Multi-Camera Hub",
   "type": "module",
   "license": "MIT",
   "engines": {
@@ -10,8 +10,16 @@
   "main": "src/server.mjs",
   "scripts": {
     "start": "node src/server.mjs",
-    "check": "node --check src/config.mjs src/raw_ws.mjs src/raw_stream_hub.mjs src/direct_tapo_ptz.mjs src/ptz_tracker.mjs src/server.mjs scripts/privacy-audit.mjs tests/test_raw_stream.mjs tests/test_direct_ptz.mjs tests/test_server_e2e.mjs && node -e \"import('node:fs').then(fs=>{const h=fs.readFileSync('src/public/index.html','utf8');const m=h.match(/<script type=\\\"module\\\">([\\s\\S]*?)<\\/script>/);if(!m)throw new Error('Missing module script');const tmp='.html-check.tmp.mjs';fs.writeFileSync(tmp,m[1]);import('node:child_process').then(cp=>{try{cp.execFileSync(process.execPath,['--check',tmp],{stdio:'inherit'})}finally{fs.unlinkSync(tmp)}});});\" && python3 -B -m py_compile src/tapo_ptz_daemon.py",
-    "test": "node tests/test_direct_ptz.mjs && node tests/test_raw_stream.mjs && node tests/test_server_e2e.mjs",
+    "start:c660": "node src/server.mjs",
+    "start:c210": "node cameras/tapo-c210/server.mjs",
+    "start:reolink": "node cameras/reolink-doorbell/server.mjs",
+    "start:hub": "node hub/server.mjs",
+    "check": "node --check src/config.mjs src/raw_ws.mjs src/raw_stream_hub.mjs src/direct_tapo_ptz.mjs src/ptz_tracker.mjs src/server.mjs cameras/tapo-c210/raw_ws.mjs cameras/tapo-c210/raw_stream_hub.mjs cameras/tapo-c210/direct_onvif_ptz.mjs cameras/tapo-c210/ptz_tracker.mjs cameras/tapo-c210/server.mjs cameras/reolink-doorbell/raw_ws.mjs cameras/reolink-doorbell/raw_flv_hub.mjs cameras/reolink-doorbell/doorbell_state.mjs cameras/reolink-doorbell/server.mjs hub/server.mjs scripts/privacy-audit.mjs tests/test_raw_stream.mjs tests/test_direct_ptz.mjs tests/test_server_e2e.mjs cameras/tapo-c210/tests/test_raw_stream.mjs cameras/tapo-c210/tests/test_direct_ptz.mjs cameras/tapo-c210/tests/test_viewer_e2e.mjs cameras/reolink-doorbell/tests/test_raw_flv.mjs cameras/reolink-doorbell/tests/test_viewer_e2e.mjs hub/tests/test_cameras_hub.mjs && node -e \"import('node:fs').then(async fs=>{const cp=await import('node:child_process');const files=['src/public/index.html','cameras/tapo-c210/index.html','cameras/reolink-doorbell/index.html','hub/index.html'];for(const f of files){const h=fs.readFileSync(f,'utf8');const m=h.match(/<script(?:\\s+type=\\\"module\\\")?>([\\s\\S]*?)<\\/script>/);if(!m)throw new Error('Missing script in '+f);const tmp='.html-check.tmp.mjs';fs.writeFileSync(tmp,m[1]);try{cp.execFileSync(process.execPath,['--check',tmp],{stdio:'inherit'})}finally{fs.unlinkSync(tmp)}}});\" && python3 -B -m py_compile src/tapo_ptz_daemon.py",
+    "test": "npm run test:c660 && npm run test:c210 && npm run test:reolink && npm run test:hub",
+    "test:c660": "node tests/test_direct_ptz.mjs && node tests/test_raw_stream.mjs && node tests/test_server_e2e.mjs",
+    "test:c210": "node cameras/tapo-c210/tests/test_raw_stream.mjs && node cameras/tapo-c210/tests/test_direct_ptz.mjs && node cameras/tapo-c210/tests/test_viewer_e2e.mjs",
+    "test:reolink": "node cameras/reolink-doorbell/tests/test_raw_flv.mjs && node cameras/reolink-doorbell/tests/test_viewer_e2e.mjs",
+    "test:hub": "node hub/tests/test_cameras_hub.mjs",
     "test:raw": "node tests/test_raw_stream.mjs",
     "test:ptz": "node tests/test_direct_ptz.mjs",
     "test:e2e": "node tests/test_server_e2e.mjs",
@@ -20,8 +28,13 @@
   "keywords": [
     "tapo",
     "c660",
+    "c210",
+    "reolink",
+    "doorbell",
     "tp-link",
     "tpap",
+    "onvif",
+    "http-flv",
     "webcodecs",
     "audioworklet",
     "ptz",
@@ -29,6 +42,7 @@
     "hevc",
     "h264",
     "mpeg-ts",
+    "multi-camera",
     "frigate",
     "home-assistant"
   ]

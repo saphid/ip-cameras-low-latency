@@ -1,0 +1,29 @@
+# Example systemd unit for running the Unified Multi-Camera Hub
+#
+# Install:
+#   sudo cp deploy/cameras-hub.service.example /etc/systemd/system/cameras-hub.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now cameras-hub.service
+
+[Unit]
+Description=Home Cameras Hub (All-at-Once Live WebCodecs Wall + Individual Native Viewers)
+After=network-online.target tapo-c660-viewer.service tapo-c210-viewer.service reolink-doorbell-viewer.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/tapo-c660-low-latency/hub
+EnvironmentFile=/opt/tapo-c660-low-latency/.env
+ExecStart=/usr/bin/env node /opt/tapo-c660-low-latency/hub/server.mjs
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+MemoryMax=512M
+TasksMax=256
+
+[Install]
+WantedBy=multi-user.target
