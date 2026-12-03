@@ -16,13 +16,13 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { loadConfig, resolvePythonBin } from '../src/config.mjs';
-import { DirectTapoPTZ, resolveMoveDelta } from '../src/direct_tapo_ptz.mjs';
-import { FrigatePersonTracker, HomeAssistantPTZ } from '../src/ptz_tracker.mjs';
-import { attachControlChannel, createMotorControl } from '../src/server.mjs';
+import { loadConfig, resolvePythonBin } from '../config.mjs';
+import { DirectTapoPTZ, resolveMoveDelta } from '../direct_tapo_ptz.mjs';
+import { FrigatePersonTracker, HomeAssistantPTZ } from '../ptz_tracker.mjs';
+import { attachControlChannel, createMotorControl } from '../server.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const SRC_DIR = path.resolve(__dirname, '..', 'src');
+const SRC_DIR = path.resolve(__dirname, '..');
 const cfg = loadConfig();
 const PYTHON_BIN = resolvePythonBin();
 

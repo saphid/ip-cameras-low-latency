@@ -21,7 +21,7 @@ import { execFileSync } from 'node:child_process';
 import { performance } from 'node:perf_hooks';
 import { createRequire } from 'node:module';
 
-import { loadConfig } from '../src/config.mjs';
+import { loadConfig } from '../config.mjs';
 import {
   RawTapoStreamHub,
   PtsUnwrapper,
@@ -32,7 +32,7 @@ import {
   buildHvcC,
   buildHevcCodecString,
   buildAnnexBFromWireKeyframe,
-} from '../src/raw_stream_hub.mjs';
+} from '../raw_stream_hub.mjs';
 
 const cfg = loadConfig();
 const FFMPEG_BIN = cfg.ffmpegBin;

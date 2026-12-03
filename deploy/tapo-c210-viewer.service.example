@@ -12,9 +12,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/opt/tapo-c660-low-latency/cameras/tapo-c210
-EnvironmentFile=/opt/tapo-c660-low-latency/.env
-ExecStart=/usr/bin/env node /opt/tapo-c660-low-latency/cameras/tapo-c210/server.mjs
+WorkingDirectory=/opt/ip-cameras-low-latency/cameras/tapo-c210
+EnvironmentFile=/opt/ip-cameras-low-latency/.env
+ExecStart=/usr/bin/env node /opt/ip-cameras-low-latency/cameras/tapo-c210/server.mjs
 Restart=on-failure
 RestartSec=3
 UMask=0077

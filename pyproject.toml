@@ -1,7 +1,7 @@
 [project]
-name = "tapo-c660-low-latency"
-version = "1.0.0"
-description = "Persistent direct port-443 TPAP SPAKE2+ PTZ daemon for the Tapo C660 ultra-low-latency viewer"
+name = "ip-cameras-low-latency"
+version = "2.0.0"
+description = "Optional Python helpers (Tapo C660 persistent port-443 TPAP SPAKE2+ PTZ daemon) for the ip-cameras-low-latency suite"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"

@@ -4,19 +4,55 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
     container_name: tapo-c660-viewer
+    command: ["node", "cameras/tapo-c660/server.mjs"]
     restart: unless-stopped
     env_file:
       - ../.env
     environment:
       BIND_HOST: "0.0.0.0"
-      PORT: "${PORT:-8865}"
+      PORT: "${TAPO_C660_PORT:-8865}"
     ports:
       # Bind to localhost by default; put HTTPS reverse proxy (Caddy/nginx/Tailscale) in front
-      - "127.0.0.1:${PORT:-8865}:${PORT:-8865}"
-    # If your camera is on a VLAN or you use a local go2rtc/Frigate on host loopback,
-    # you may switch to `network_mode: host` (and remove `ports:` above).
+      - "127.0.0.1:${TAPO_C660_PORT:-8865}:${TAPO_C660_PORT:-8865}"
     security_opt:
       - no-new-privileges:true
     read_only: true
     tmpfs:
       - /tmp:size=64m
+
+  # Uncomment additional cameras and the Multi-Camera Hub as needed:
+  #
+  # reolink-doorbell-viewer:
+  #   build:
+  #     context: ..
+  #     dockerfile: deploy/Dockerfile
+  #   command: ["node", "cameras/reolink-doorbell/server.mjs"]
+  #   restart: unless-stopped
+  #   env_file: [../.env]
+  #   environment:
+  #     BIND_HOST: "127.0.0.1"
+  #     PORT: "${FRONT_DOOR_PORT:-8866}"
+  #   network_mode: host
+  #
+  # tapo-c210-viewer:
+  #   build:
+  #     context: ..
+  #     dockerfile: deploy/Dockerfile
+  #   command: ["node", "cameras/tapo-c210/server.mjs"]
+  #   restart: unless-stopped
+  #   env_file: [../.env]
+  #   environment:
+  #     BIND_HOST: "127.0.0.1"
+  #     PORT: "${TAPO_C210_PORT:-8867}"
+  #   network_mode: host
+  #
+  # cameras-hub:
+  #   build:
+  #     context: ..
+  #     dockerfile: deploy/Dockerfile
+  #   command: ["node", "hub/server.mjs"]
+  #   restart: unless-stopped
+  #   env_file: [../.env]
+  #   environment:
+  #     PORT: "${HUB_PORT:-8868}"
+  #   network_mode: host

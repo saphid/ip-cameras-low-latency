@@ -27,19 +27,19 @@ import { execFileSync, spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
-import { loadConfig } from '../src/config.mjs';
-import { splitAnnexB } from '../src/raw_stream_hub.mjs';
-import { FrigatePersonTracker } from '../src/ptz_tracker.mjs';
+import { loadConfig } from '../config.mjs';
+import { splitAnnexB } from '../raw_stream_hub.mjs';
+import { FrigatePersonTracker } from '../ptz_tracker.mjs';
 import {
   createOriginPolicy,
   createWsClient,
   enforceClientBackpressure,
   sendWsJson,
-} from '../src/server.mjs';
+} from '../server.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = path.resolve(__dirname, '..');
-const SERVER_PATH = path.join(REPO_ROOT, 'src', 'server.mjs');
+const REPO_ROOT = path.resolve(__dirname, '../../..');
+const SERVER_PATH = path.join(__dirname, '..', 'server.mjs');
 const cfg = loadConfig();
 const FFMPEG_BIN = cfg.ffmpegBin;
 
