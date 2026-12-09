@@ -157,6 +157,20 @@ Ready-to-adapt units live in [`deploy/`](deploy/):
 
 Behind an HTTPS reverse proxy (Tailscale Serve, Caddy, nginx), set `ALLOWED_ORIGINS=https://your-host.example` in `.env` so Host/Origin/WebSocket checks accept your public origin.
 
+### Embedding Camera Pages in Another Origin
+
+By default the hub only lets its own origin frame the camera pages it proxies under `/cam/:id/` (`frame-ancestors 'self'` + `X-Frame-Options: SAMEORIGIN`). To embed one in a page served from another origin (for example a wall screen's sandboxed iframe), list that origin in `.env`:
+
+```bash
+FRAME_ANCESTORS=https://screen.example.com
+```
+
+- Space- or comma-separated plain `http(s)://host[:port]` origins only; anything else is ignored with a startup warning, so the value cannot inject other CSP directives.
+- Only the proxied camera pages gain the extra `frame-ancestors` entries (and drop `X-Frame-Options`, which cannot list origins). The hub page `/` always stays `frame-ancestors 'self'`.
+- Use an `https` embedder so the viewer keeps a secure context; WebCodecs needs one.
+- A sandboxed iframe needs `allow-scripts allow-same-origin`; without `allow-same-origin` the viewer's WebSocket and API requests carry `Origin: null` and the hub's origin checks reject them.
+- If the embedding frame is sandboxed without downloads, add `noSnap=1` to the camera URL (for example `/cam/tapo-c660/?noSnap=1`) to hide the 📷 Snap button, which cannot save files there. It is opt-in and independent of `embed=1`.
+
 ### Docker Compose
 
 ```bash
@@ -204,6 +218,7 @@ npm run test:hub
 ## Security & Privacy Highlights
 
 - **Loopback-only by default (`127.0.0.1`)** with strict `Host`, `Origin`, `Sec-Fetch-Site`, exact `application/json` `Content-Type`, path-traversal rejection, and bounded bodies.
+- **Same-origin framing by default:** camera pages under `/cam/` can only be framed by the hub unless you opt other origins in with `FRAME_ANCESTORS`; the hub page itself is never framable cross-origin.
 - **Zero idle connections:** Multiplexed streams tear down automatically when viewers disconnect or background tabs.
 - **Physical PTZ safety:** Read-only discovery, explicit-action `Stop` verification, camera-side `PT2S` timeout + server deadman fencing, auth circuit breakers, and single-queue hardware auto-track serialization.
 - **Automated leak gate:** `npm run audit:privacy` blocks private IPs, tailnet/Nabu Casa domains, home paths, secret-manager URIs, MACs, tokens, and media captures.

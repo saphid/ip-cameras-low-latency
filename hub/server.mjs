@@ -28,6 +28,25 @@ const UPSTREAM_WS_CONNECT_TIMEOUT_MS = 5_000;
 
 const DEFAULT_ALLOWED_ORIGINS = [];
 
+/**
+ * Extra origins allowed to frame the camera pages under /cam/ (for example a wall screen
+ * served from another origin). Only plain http(s) origins are accepted, so a value cannot
+ * inject other CSP directives; anything else is reported as rejected. The hub page itself
+ * always stays `frame-ancestors 'self'`.
+ */
+export function parseFrameAncestors(raw = process.env.FRAME_ANCESTORS) {
+  const accepted = [];
+  const rejected = [];
+  for (const origin of String(raw || '').split(/[\s,]+/).filter(Boolean)) {
+    (/^https?:\/\/[A-Za-z0-9.-]+(:\d+)?$/.test(origin) ? accepted : rejected).push(origin);
+  }
+  return { accepted, rejected };
+}
+
+export function frameAncestorsCsp(extraOrigins = []) {
+  return ["frame-ancestors 'self'", ...extraOrigins].join(' ');
+}
+
 function loadCamerasFromEnv() {
   const raw = (process.env.CAMERAS_JSON || '').trim();
   if (raw) {
@@ -336,7 +355,12 @@ export function createHubServer({
   defaultPublicOrigins = DEFAULT_ALLOWED_ORIGINS,
   port = PORT,
   indexHtmlPath = path.join(__dirname, 'index.html'),
+  frameAncestors = parseFrameAncestors(),
 } = {}) {
+  if (frameAncestors.rejected.length) {
+    console.warn(`[cameras-hub] FRAME_ANCESTORS ignored invalid entries: ${frameAncestors.rejected.join(' ')}`);
+  }
+  const cameraFrameCsp = frameAncestorsCsp(frameAncestors.accepted);
   const cameraList = cameras.map((c) => ({
     ...c,
     allowedWsPaths: c.allowedWsPaths instanceof Set ? c.allowedWsPaths : new Set(c.allowedWsPaths || []),
@@ -517,8 +541,9 @@ export function createHubServer({
           }
           const ct = String(upRes.headers['content-type'] || '').toLowerCase();
           if (ct.includes('text/html')) {
-            respHeaders['Content-Security-Policy'] = "frame-ancestors 'self'";
-            respHeaders['X-Frame-Options'] = 'SAMEORIGIN';
+            respHeaders['Content-Security-Policy'] = cameraFrameCsp;
+            // X-Frame-Options cannot list origins; only send it when no other framer is allowed.
+            if (!frameAncestors.accepted.length) respHeaders['X-Frame-Options'] = 'SAMEORIGIN';
           }
           respHeaders['X-Content-Type-Options'] = 'nosniff';
           if (!res.headersSent) {
