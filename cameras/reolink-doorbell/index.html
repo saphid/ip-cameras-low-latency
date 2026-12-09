@@ -470,6 +470,7 @@
       button.btn { font-size: 11px; padding: 5px 8px; }
       #vol-slider { width: 52px; }
     }
+    body.no-snap #snap-btn { display: none; }
   </style>
 </head>
 <body>
@@ -623,6 +624,9 @@
     ];
 
     const params = new URLSearchParams(location.search);
+    // noSnap=1: embedders that cannot save files (a sandboxed kiosk frame) hide Snapshot
+    // instead of showing a button that cannot work.
+    if (params.get('noSnap') === '1') document.body.classList.add('no-snap');
     const reqStream = params.get('stream');
     let currentMode = VALID_MODES.has(reqStream) ? reqStream : 'main';
 

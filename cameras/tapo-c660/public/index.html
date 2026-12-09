@@ -569,6 +569,7 @@
       .pill { font-size: 11px; padding: 5px 9px; gap: 5px; }
       button.btn { font-size: 11px; padding: 5px 9px; }
     }
+    body.no-snap #snap-btn { display: none; }
   </style>
 </head>
 <body>
@@ -688,6 +689,9 @@
     const ZOOM_PRESETS = [1.0, 1.6, 2.2];
 
     const params = new URLSearchParams(location.search);
+    // noSnap=1: embedders that cannot save files (a sandboxed kiosk frame) hide Snapshot
+    // instead of showing a button that cannot work.
+    if (params.get('noSnap') === '1') document.body.classList.add('no-snap');
     const isEmbed = params.get('embed') === '1';
     if (isEmbed) {
       document.body.classList.add('embed-mode');
