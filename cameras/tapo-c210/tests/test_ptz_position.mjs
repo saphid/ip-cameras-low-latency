@@ -144,10 +144,13 @@ await test('ContinuousMove stays stale until a confirmed Stop, then refreshes pr
   assert.equal(ptz.positionTelemetry().positionStale, true);
   await sleep(200);
   assert.equal((await ptz.stopMove()).ok, true);
-  // Refresh is due ~500 ms after Stop (settle + margin), later if a busy check defers it; wait on the read, not a fixed sleep.
-  const refreshDeadline = Date.now() + 2500;
+  // A confirmed Stop cuts the settle to ~400 ms, so the refresh lands ~500 ms after Stop (later only if a busy
+  // check defers it). Without that cut it would wait for the 2.2 s ContinuousMove settle. Wait on the read, not a
+  // fixed sleep, but keep the bound well under the uncut settle so the test still catches that regression.
+  const stoppedAt = Date.now();
+  const refreshDeadline = stoppedAt + 1500;
   while ((count('GetStatus', mark) < 1 || ptz.positionTelemetry().positionStale) && Date.now() < refreshDeadline) await sleep(20);
-  assert.ok(count('GetStatus', mark) >= 1, 'refreshed after Stop');
+  assert.ok(count('GetStatus', mark) >= 1, `refreshed after Stop (within 1500 ms; waited ${Date.now() - stoppedAt} ms)`);
   assert.equal(ptz.positionTelemetry().positionStale, false);
   await ptz.revoke();
 });
