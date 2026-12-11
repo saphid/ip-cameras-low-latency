@@ -452,6 +452,100 @@
     background: #000;
   }
 
+  /* ===== CROSS-CAMERA FOLLOW ===== */
+  /* Follow layout: the camera that currently sees the person is large; the rest form a side strip */
+  .grid-view.layout-follow {
+    grid-template-columns: minmax(0, 3.4fr) minmax(0, 1fr);
+    grid-template-rows: repeat(var(--follow-side, 2), minmax(0, 1fr));
+    grid-auto-flow: dense;
+  }
+  .grid-view.layout-follow .cam-tile.hero {
+    grid-column: 1;
+    grid-row: 1 / -1;
+  }
+  @media (max-width: 820px) {
+    .grid-view.layout-follow {
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      grid-template-rows: none;
+      grid-auto-rows: minmax(110px, auto);
+    }
+    .grid-view.layout-follow .cam-tile.hero {
+      grid-column: 1 / -1;
+      grid-row: auto;
+      order: -1;
+    }
+  }
+  .grid-view.follow-on .cam-tile.follow-cam .cam-overlay-svg.base { display: none; }
+  .grid-view.follow-on .cam-tile.follow-cam { cursor: crosshair; }
+  .grid-view.follow-on .cam-tile:not(.follow-cam) { opacity: 0.55; }
+  .grid-view.follow-on .cam-tile.hero.follow-target {
+    border-color: rgba(245, 158, 11, 0.85);
+    box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.35) inset;
+  }
+  .follow-overlay-svg {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    display: none;
+  }
+  .grid-view.follow-on .follow-overlay-svg { display: block; }
+  .follow-overlay-svg text {
+    font: 700 30px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    paint-order: stroke;
+    stroke: rgba(0, 0, 0, 0.75);
+    stroke-width: 6px;
+  }
+  .cam-tile.follow-flash { animation: followFlash 750ms ease-out 1; }
+  @keyframes followFlash {
+    0% { box-shadow: 0 0 0 4px rgba(245, 158, 11, 0.95), 0 0 28px rgba(245, 158, 11, 0.6); }
+    100% { box-shadow: 0 0 0 0 rgba(245, 158, 11, 0); }
+  }
+
+  .follow-banner {
+    position: absolute;
+    top: 12px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 20;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    max-width: calc(100% - 24px);
+    padding: 7px 8px 7px 12px;
+    border-radius: 999px;
+    background: rgba(11, 16, 25, 0.88);
+    border: 1px solid rgba(245, 158, 11, 0.55);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    color: #fef3c7;
+    font-size: 12.5px;
+    font-weight: 600;
+    box-shadow: 0 6px 24px rgba(0, 0, 0, 0.45);
+  }
+  .follow-banner.searching { border-color: rgba(56, 189, 248, 0.6); color: #e0f2fe; }
+  .follow-banner.lost { border-color: rgba(148, 163, 184, 0.5); color: #e2e8f0; }
+  .follow-banner .fb-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  .follow-banner .ctrl-btn { padding: 4px 9px; }
+  .follow-toast {
+    position: absolute;
+    left: 50%;
+    bottom: 18px;
+    transform: translate(-50%, 12px);
+    z-index: 21;
+    padding: 8px 14px;
+    border-radius: 10px;
+    background: rgba(245, 158, 11, 0.92);
+    color: #1c1204;
+    font-size: 13px;
+    font-weight: 700;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 160ms ease, transform 160ms ease;
+  }
+  .follow-toast.show { opacity: 1; transform: translate(-50%, 0); }
+
   .hidden { display: none !important; }
 </style>
 </head>
@@ -497,6 +591,7 @@
         <button class="tab-btn active" id="btn-q-balanced" data-q="balanced" title="Crisp low-latency H.264">HD</button>
         <button class="tab-btn" id="btn-q-max" data-q="max" title="Maximum native resolution (4K/5MP/2K)">Max</button>
       </div>
+      <button class="ctrl-btn" id="btn-follow" title="Find a person and follow them across cameras (T)">🎯 Follow</button>
       <button class="ctrl-btn" id="btn-mute-all" title="Mute all audio (M)">🔇</button>
       <button class="ctrl-btn" id="btn-fs-grid" title="Fullscreen (F)">⛶</button>
     </div>
@@ -513,6 +608,11 @@
   <main class="stage">
     <section class="grid-view layout-mosaic" id="grid-view" aria-label="All cameras grid"></section>
     <section class="solo-view" id="solo-view" aria-label="Individual camera viewer"></section>
+    <div class="follow-banner hidden" id="follow-banner" role="status" aria-live="polite">
+      <span class="fb-text" id="follow-text"></span>
+      <button class="ctrl-btn" id="btn-follow-stop" title="Stop following (Esc)">Stop</button>
+    </div>
+    <div class="follow-toast" id="follow-toast" aria-hidden="true"></div>
   </main>
 </div>
 
@@ -539,6 +639,7 @@
       audioCodec: 'pcmu',
       streams: { balanced: '720p', max: '4k', eco: '720p', fallback: '720p' },
       standaloneUrl: './cam/tapo-c660/',
+      hasPresets: true,
     },
     {
       id: 'back-deck',
@@ -758,6 +859,8 @@
       this.canvas = this.el.querySelector('.cam-canvas');
       this.ctx2d = this.canvas.getContext('2d', { alpha: false, desynchronized: true });
       this.svgEl = this.el.querySelector('.cam-overlay-svg');
+      this.followSvgEl = this.el.querySelector('.follow-overlay-svg');
+      this.nameEl = this.el.querySelector('.tile-name');
       this.placeholderEl = this.el.querySelector('.cam-placeholder');
       this.placeholderTextEl = this.el.querySelector('.cam-placeholder-text');
       this.dotEl = this.el.querySelector('.tile-dot');
@@ -792,10 +895,38 @@
         rx = 0;
         ry = (ch - rh) / 2;
       }
-      this.svgEl.style.left = `${rx}px`;
-      this.svgEl.style.top = `${ry}px`;
-      this.svgEl.style.width = `${rw}px`;
-      this.svgEl.style.height = `${rh}px`;
+      for (const svg of [this.svgEl, this.followSvgEl]) {
+        svg.style.left = `${rx}px`;
+        svg.style.top = `${ry}px`;
+        svg.style.width = `${rw}px`;
+        svg.style.height = `${rh}px`;
+      }
+    }
+
+    setName(name) {
+      if (!name || name === this.cam.name) return;
+      this.cam.name = name;
+      this.nameEl.textContent = name;
+      this.el.querySelector('.btn-audio').title = `Listen to ${name}`;
+      this.el.querySelector('.btn-solo').title = `Open ${name} full controls`;
+    }
+
+    /** Person box under a click, in normalized video coordinates (smallest box wins). */
+    hitTestPerson(ev) {
+      const r = this.followSvgEl.getBoundingClientRect();
+      if (!r.width || !r.height) return null;
+      const x = (ev.clientX - r.left) / r.width;
+      const y = (ev.clientY - r.top) / r.height;
+      let best = null;
+      for (const obj of this.lastObjects) {
+        if (obj.label !== 'person' || !Array.isArray(obj.box)) continue;
+        const [bx, by, bw, bh] = obj.box;
+        const pad = 0.02;
+        if (x >= bx - pad && x <= bx + bw + pad && y >= by - pad && y <= by + bh + pad) {
+          if (!best || bw * bh < best.box[2] * best.box[3]) best = obj;
+        }
+      }
+      return best;
     }
 
     _buildDom() {
@@ -805,7 +936,8 @@
       el.innerHTML = `
         <div class="cam-canvas-wrap">
           <canvas class="cam-canvas"></canvas>
-          <svg class="cam-overlay-svg" viewBox="0 0 1000 1000" preserveAspectRatio="none"></svg>
+          <svg class="cam-overlay-svg base" viewBox="0 0 1000 1000" preserveAspectRatio="none"></svg>
+          <svg class="follow-overlay-svg" viewBox="0 0 1000 1000" preserveAspectRatio="none"></svg>
           <div class="cam-placeholder">
             <div class="spinner"></div>
             <div class="cam-placeholder-text">Connecting ${this.cam.name}…</div>
@@ -820,6 +952,8 @@
             <div class="tile-stats">${this.cam.subtitle}</div>
           </div>
           <div class="tile-actions">
+            <!-- First, so revealing it grows the bar leftward without moving the other buttons -->
+            <button class="icon-btn btn-preset hidden" title="Move to saved preset">📍</button>
             <button class="icon-btn btn-audio" title="Listen to ${this.cam.name}">🔇</button>
             <button class="icon-btn btn-pin" title="Make large in Mosaic">📌</button>
             <button class="icon-btn btn-snap" title="Save live snapshot">📷</button>
@@ -835,6 +969,10 @@
       // Clicking tile opens Individual view
       el.addEventListener('click', (ev) => {
         if (ev.target.closest('.tile-actions')) return;
+        if (follow.mode) {
+          follow.onTileClick(this, ev);
+          return;
+        }
         this.onSelectSolo(this.cam.id);
       });
 
@@ -858,7 +996,46 @@
         this.onSelectSolo(this.cam.id);
       });
 
+      if (this.cam.hasPresets) this._initPresetButton(el.querySelector('.btn-preset'));
+
       return el;
+    }
+
+    /** One-tap saved preset (e.g. "Overview"), shown only when the camera viewer reports it exists. */
+    async _initPresetButton(btn) {
+      const base = `./cam/${this.cam.id}/api/ptz`;
+      let name = null;
+      try {
+        const r = await fetch(`${base}/presets`, { cache: 'no-store' });
+        const st = r.ok ? await r.json() : null;
+        if (!st?.available || typeof st.preset !== 'string') return;
+        name = st.preset;
+      } catch {
+        return;
+      }
+      btn.title = `Move ${this.cam.name} to "${name}"`;
+      btn.classList.remove('hidden');
+      btn.addEventListener('click', async (ev) => {
+        ev.stopPropagation();
+        if (btn.disabled) return;
+        btn.disabled = true;
+        follow.toast(`${this.cam.name} → ${name}…`);
+        try {
+          const r = await fetch(`${base}/preset`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name }),
+          });
+          const out = await r.json().catch(() => ({}));
+          if (r.ok && out.ok !== false) follow.toast(`${this.cam.name} at ${name}`);
+          else if (out.outcomeUnknown || r.status === 504) follow.toast(`${name}: outcome unknown (timed out)`);
+          else follow.toast(`${name} failed: ${out.error || r.status}`);
+        } catch (err) {
+          follow.toast(`${name} failed: ${err.message || 'network error'}`);
+        } finally {
+          btn.disabled = false;
+        }
+      });
     }
 
     setAudioState(isSolo) {
@@ -1024,6 +1201,7 @@
         rects.push(`<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${w.toFixed(1)}" height="${h.toFixed(1)}" fill="none" stroke="${color}" stroke-width="4" rx="8" vector-effect="non-scaling-stroke"/>`);
       }
       this.svgEl.innerHTML = rects.join('');
+      follow.onDetections(this);
 
       // Update chips & nav alert badges
       const chips = [];
@@ -1328,10 +1506,12 @@
 
   const tiles = new Map();
 
-  function setHeroCam(camId) {
+  function setHeroCam(camId, { persist = true } = {}) {
     if (!CAMERA_MAP.has(camId)) return;
     heroCamId = camId;
-    try { localStorage.setItem('camerasHubHero', heroCamId); } catch {}
+    if (persist) {
+      try { localStorage.setItem('camerasHubHero', heroCamId); } catch {}
+    }
     for (const [id, tile] of tiles) {
       tile.el.classList.toggle('hero', id === heroCamId);
     }
@@ -1340,6 +1520,7 @@
   function applyLayout(layout) {
     currentLayout = layout === 'equal' ? 'equal' : 'mosaic';
     try { localStorage.setItem('camerasHubLayout', currentLayout); } catch {}
+    gridView.classList.remove('layout-follow');
     gridView.classList.toggle('layout-mosaic', currentLayout === 'mosaic');
     gridView.classList.toggle('layout-equal', currentLayout === 'equal');
     document.getElementById('btn-layout-mosaic').classList.toggle('active', currentLayout === 'mosaic');
@@ -1424,6 +1605,8 @@
         }
       }
     } else {
+      // Following needs every follow camera's live frames + detections, which solo view closes.
+      if (follow.mode) follow.stop();
       // Stop ALL grid WebSockets immediately so unwatched cameras stay completely idle!
       toggleTileAudio(null);
       for (const [id, tile] of tiles) {
@@ -1458,12 +1641,353 @@
     }
   }
 
+
+  /* ==================== CROSS-CAMERA PERSON FOLLOW ==================== */
+  // Detections come from each viewer's host-side (Frigate) tracker over the tile WebSocket, so no camera needs an
+  // on-device TPU. Between those sparse detections a mean-shift tracker follows the person on the decoded frames.
+  const followBanner = document.getElementById('follow-banner');
+  const followText = document.getElementById('follow-text');
+  const followToast = document.getElementById('follow-toast');
+  const btnFollow = document.getElementById('btn-follow');
+
+  const follow = {
+    mod: null,
+    engine: null,
+    loading: null,
+    mode: false,
+    cams: new Set(CAMERAS.map((c) => c.id)),
+    links: [],
+    prevHero: null,
+    timer: null,
+    tracker: null,
+    trackerKey: '',
+    trackerFrameSeq: -1,
+    lastTargetDet: { objKey: '', boxKey: '' },
+    toastTimer: null,
+    lastBannerKey: '',
+    grabCanvas: document.createElement('canvas'),
+    sigCanvas: document.createElement('canvas'),
+    grabCtx: null,
+    sigCtx: null,
+
+    configure(cfg) {
+      if (!cfg || !Array.isArray(cfg.cameras)) return;
+      const ids = cfg.cameras.filter((id) => CAMERA_MAP.has(id));
+      if (ids.length === 0) return;
+      this.cams = new Set(ids);
+      this.links = Array.isArray(cfg.links) ? cfg.links : [];
+      // Rare boot race (T pressed before the catalog loaded): end that session so nothing keeps the old group/links
+      if (this.mode) this.stop();
+      this.engine = null; // rebuilt with the new cameras + links on the next start
+    },
+
+    load() {
+      if (this.mod) return Promise.resolve(this.mod);
+      if (!this.loading) {
+        this.loading = import('./follow_engine.mjs').then((mod) => {
+          this.mod = mod;
+          return mod;
+        }).catch((err) => {
+          this.loading = null;
+          throw err;
+        });
+      }
+      return this.loading;
+    },
+
+    async start(target = {}) {
+      let mod;
+      try {
+        mod = await this.load();
+      } catch {
+        this.toast('Follow engine failed to load');
+        return false;
+      }
+      if (currentView !== 'all') setView('all');
+      if (!this.engine) {
+        this.engine = new mod.CrossCameraFollower({ cameraIds: [...this.cams], links: this.links });
+        this.tracker = new mod.MeanShiftTracker();
+        this.grabCtx = this.grabCanvas.getContext('2d', { willReadFrequently: true });
+        this.sigCtx = this.sigCanvas.getContext('2d', { willReadFrequently: true });
+        this.sigCanvas.width = 24;
+        this.sigCanvas.height = 48;
+      }
+      if (!this.mode) {
+        this.prevHero = heroCamId;
+        this.mode = true;
+        gridView.classList.add('follow-on');
+        gridView.classList.remove('layout-mosaic', 'layout-equal');
+        gridView.classList.add('layout-follow');
+        gridView.style.setProperty('--follow-side', String(Math.max(1, CAMERAS.length - 1)));
+        for (const [id, tile] of tiles) tile.el.classList.toggle('follow-cam', this.cams.has(id));
+        btnFollow.classList.add('active');
+        if (!this.timer) this.timer = setInterval(() => this.step(), 100);
+      }
+      const now = Date.now();
+      for (const [id, tile] of tiles) {
+        if (this.cams.has(id)) this.engine.ingest(id, tile.lastObjects, now);
+      }
+      this.tracker.reset();
+      this.trackerKey = '';
+      this.engine.start({
+        cameraId: target.cameraId || null,
+        objectId: target.objectId ?? null,
+        preferCamera: this.cams.has(heroCamId) ? heroCamId : [...this.cams][0],
+      }, now);
+      for (const [id, tile] of tiles) if (this.cams.has(id)) this.computeSignatures(tile, now);
+      this.handleEvents(this.engine.tick(now));
+      this.render();
+      return true;
+    },
+
+    stop() {
+      if (!this.mode) return;
+      this.mode = false;
+      if (this.timer) { clearInterval(this.timer); this.timer = null; }
+      this.engine?.stop();
+      this.engine?.drainEvents();
+      this.tracker?.reset();
+      this.trackerKey = '';
+      gridView.classList.remove('follow-on', 'layout-follow');
+      for (const tile of tiles.values()) {
+        tile.el.classList.remove('follow-cam', 'follow-target', 'follow-flash');
+        tile.followSvgEl.innerHTML = '';
+        tile.followHtml = '';
+      }
+      followBanner.classList.add('hidden');
+      btnFollow.classList.remove('active');
+      this.lastBannerKey = '';
+      applyLayout(currentLayout);
+      if (this.prevHero) setHeroCam(this.prevHero);
+    },
+
+    toggle() {
+      if (this.mode) this.stop();
+      else this.start();
+    },
+
+    onTileClick(tile, ev) {
+      if (!this.cams.has(tile.cam.id)) return;
+      const hit = tile.hitTestPerson(ev);
+      if (hit) {
+        this.start({ cameraId: tile.cam.id, objectId: hit.id });
+      } else if (tile.cam.id !== heroCamId) {
+        setHeroCam(tile.cam.id, { persist: false }); // manual peek; auto-switching continues
+      }
+    },
+
+    /** Called on every detection update of every tile. */
+    onDetections(tile) {
+      if (!this.mode || !this.engine || !this.cams.has(tile.cam.id)) return;
+      const now = Date.now();
+      this.engine.ingest(tile.cam.id, tile.lastObjects, now);
+      this.computeSignatures(tile, now);
+      const st = this.engine.getState();
+      if (st.cameraId === tile.cam.id && st.objectId) {
+        const obj = tile.lastObjects.find((o) => String(o.id) === String(st.objectId));
+        const objKey = `${tile.cam.id}|${st.objectId}`;
+        const boxKey = obj && Array.isArray(obj.box) ? obj.box.map((n) => Number(n).toFixed(3)).join(',') : '';
+        // Only a genuinely new detection of the same person may correct the visual tracker; re-broadcasts of an
+        // unchanged (possibly seconds-old) box must not yank it back.
+        if (boxKey && objKey === this.lastTargetDet.objKey && boxKey !== this.lastTargetDet.boxKey && this.tracker.ready) {
+          const frame = this.grab(tile);
+          if (frame) this.tracker.correct(frame, obj.box);
+        }
+        if (boxKey) this.lastTargetDet = { objKey, boxKey };
+      }
+      this.render();
+    },
+
+    grab(tile, maxW = 256) {
+      const cw = tile.canvas.width;
+      const ch = tile.canvas.height;
+      if (!cw || !ch || !tile.connFramesDrawn) return null;
+      const w = Math.min(maxW, cw);
+      const h = Math.max(1, Math.round((w * ch) / cw));
+      if (this.grabCanvas.width !== w || this.grabCanvas.height !== h) {
+        this.grabCanvas.width = w;
+        this.grabCanvas.height = h;
+      }
+      try {
+        this.grabCtx.drawImage(tile.canvas, 0, 0, w, h);
+        const img = this.grabCtx.getImageData(0, 0, w, h);
+        return { data: img.data, width: w, height: h };
+      } catch {
+        return null;
+      }
+    },
+
+    computeSignatures(tile, now) {
+      if (!this.engine || !this.mod) return;
+      const cw = tile.canvas.width;
+      const ch = tile.canvas.height;
+      if (!cw || !ch || !tile.connFramesDrawn) return;
+      const st = this.engine.getState();
+      const pending = this.engine.objectsNeedingSignature(tile.cam.id, now, 1500).slice(0, 6);
+      for (const obj of pending) {
+        // For the followed person prefer the freshest (visual) box; detector boxes can lag the frame.
+        const box = st.cameraId === tile.cam.id && String(st.objectId) === obj.id && st.box ? st.box : obj.box;
+        const sx = Math.max(0, Math.floor(box[0] * cw));
+        const sy = Math.max(0, Math.floor(box[1] * ch));
+        const sw = Math.min(cw - sx, Math.ceil(box[2] * cw));
+        const sh = Math.min(ch - sy, Math.ceil(box[3] * ch));
+        if (sw < 4 || sh < 8) continue;
+        try {
+          this.sigCtx.drawImage(tile.canvas, sx, sy, sw, sh, 0, 0, 24, 48);
+          const img = this.sigCtx.getImageData(0, 0, 24, 48);
+          const sig = this.mod.computeSignature({ data: img.data, width: 24, height: 48 }, [0, 0, 1, 1]);
+          if (sig) this.engine.setSignature(tile.cam.id, obj.id, sig, now);
+        } catch {}
+      }
+    },
+
+    /** 10 Hz loop: visual tracking on the target camera + state machine tick. */
+    step() {
+      if (!this.mode || !this.engine) return;
+      const now = Date.now();
+      const st = this.engine.getState();
+      if ((st.status === 'locked' || st.status === 'searching') && st.cameraId) {
+        const tile = tiles.get(st.cameraId);
+        const key = `${st.cameraId}|${st.objectId}`;
+        // Only track on genuinely new frames (a frozen canvas after a disconnect must not "see" the person).
+        if (tile && tile.connFramesDrawn > 0 && tile.framesDrawn !== this.trackerFrameSeq) {
+          const frame = this.grab(tile);
+          if (frame) {
+            this.trackerFrameSeq = tile.framesDrawn;
+            if (key !== this.trackerKey || !this.tracker.ready) {
+              if (st.status === 'locked' && st.box && this.tracker.init(frame, st.box)) this.trackerKey = key;
+            } else {
+              const res = this.tracker.update(frame);
+              if (res) this.engine.ingestVisual(st.cameraId, res, now);
+            }
+          }
+        }
+      }
+      this.handleEvents(this.engine.tick(now));
+      this.render();
+    },
+
+    handleEvents(events) {
+      for (const ev of events) {
+        if (ev.type === 'switch') {
+          this.showCamera(ev.to, true);
+          const from = CAMERA_MAP.get(ev.from)?.name || ev.from;
+          const to = CAMERA_MAP.get(ev.to)?.name || ev.to;
+          this.toast(`${from} → ${to}`);
+          if (audioPlayer.activeCamId === ev.from) toggleTileAudio(ev.to);
+          this.tracker.reset();
+          this.trackerKey = '';
+        } else if (ev.type === 'lock' || ev.type === 'reacquire') {
+          if (ev.cameraId) this.showCamera(ev.cameraId, ev.cameraId !== heroCamId);
+          if (ev.type === 'lock' || (this.trackerKey && !this.trackerKey.endsWith(`|${ev.objectId}`))) {
+            this.tracker.reset();
+            this.trackerKey = '';
+          }
+        }
+      }
+    },
+
+    showCamera(camId, flash) {
+      if (camId !== heroCamId) setHeroCam(camId, { persist: false });
+      const tile = tiles.get(camId);
+      if (tile && flash) {
+        tile.el.classList.remove('follow-flash');
+        void tile.el.offsetWidth;
+        tile.el.classList.add('follow-flash');
+      }
+    },
+
+    toast(msg) {
+      followToast.textContent = msg;
+      followToast.classList.add('show');
+      if (this.toastTimer) clearTimeout(this.toastTimer);
+      this.toastTimer = setTimeout(() => followToast.classList.remove('show'), 1600);
+    },
+
+    render() {
+      if (!this.mode || !this.engine) return;
+      const st = this.engine.getState();
+      for (const [id, tile] of tiles) {
+        const isTargetCam = st.cameraId === id && (st.status === 'locked' || st.status === 'searching');
+        tile.el.classList.toggle('follow-target', isTargetCam);
+        if (!this.cams.has(id)) {
+          if (tile.followHtml) tile.followSvgEl.innerHTML = tile.followHtml = '';
+          continue;
+        }
+        const parts = [];
+        for (const obj of tile.lastObjects) {
+          if (obj.label !== 'person' || !Array.isArray(obj.box)) continue;
+          if (isTargetCam && String(obj.id) === String(st.objectId)) continue;
+          const [x, y, w, h] = obj.box.map((n) => Math.max(0, Math.min(1, Number(n) || 0)) * 1000);
+          parts.push(`<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${w.toFixed(1)}" height="${h.toFixed(1)}" fill="rgba(56,189,248,0.08)" stroke="#e2e8f0" stroke-width="2" stroke-dasharray="7 6" rx="8" vector-effect="non-scaling-stroke"/>`);
+        }
+        if (isTargetCam && Array.isArray(st.box)) {
+          const [bx, by, bw, bh] = st.box;
+          const x = Math.max(0, Math.min(1, bx)) * 1000;
+          const y = Math.max(0, Math.min(1, by)) * 1000;
+          const w = Math.max(0, Math.min(1, bx + bw) - Math.max(0, bx)) * 1000;
+          const h = Math.max(0, Math.min(1, by + bh) - Math.max(0, by)) * 1000;
+          const color = st.status === 'locked' ? '#f59e0b' : '#38bdf8';
+          const label = st.status === 'locked' ? `🎯 ${st.subLabel || 'Following'}` : 'searching…';
+          parts.push(`<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${w.toFixed(1)}" height="${h.toFixed(1)}" fill="none" stroke="${color}" stroke-width="4" rx="10" vector-effect="non-scaling-stroke"/>`);
+          parts.push(`<text x="${x.toFixed(1)}" y="${Math.max(34, y - 10).toFixed(1)}" fill="${color}">${escapeHtml(label)}</text>`);
+        }
+        const html = parts.join('');
+        if (html !== tile.followHtml) tile.followSvgEl.innerHTML = tile.followHtml = html;
+      }
+      this.renderBanner(st);
+    },
+
+    renderBanner(st) {
+      const cam = CAMERA_MAP.get(st.cameraId)?.name || '';
+      const who = st.subLabel || 'person';
+      let text = '';
+      let cls = '';
+      if (st.status === 'finding') {
+        text = '🎯 Looking for a person… tap anyone to follow';
+      } else if (st.status === 'locked') {
+        text = `🎯 Following ${who} · ${cam}${st.confidence === 'low' ? ' · unsure' : ''}`;
+      } else if (st.status === 'searching') {
+        cls = 'searching';
+        text = `🔎 ${who} left ${cam}${st.exitSide ? ` (${st.exitSide})` : ''} — watching other cameras…`;
+      } else if (st.status === 'lost') {
+        cls = 'lost';
+        text = `❔ Lost ${who} — tap a person to follow`;
+      }
+      const key = `${cls}|${text}`;
+      if (key === this.lastBannerKey) return;
+      this.lastBannerKey = key;
+      followText.textContent = text;
+      followBanner.classList.toggle('searching', cls === 'searching');
+      followBanner.classList.toggle('lost', cls === 'lost');
+      followBanner.classList.toggle('hidden', !text);
+    },
+  };
+
+  function applyCatalog(data) {
+    if (!data || !Array.isArray(data.cameras)) return;
+    for (const c of data.cameras) {
+      const cam = CAMERA_MAP.get(c.id);
+      if (!cam || typeof c.name !== 'string' || !c.name) continue;
+      tiles.get(c.id)?.setName(c.name);
+      cam.name = c.name;
+      const tab = document.getElementById(`tab-${c.id}`);
+      if (tab) {
+        const label = tab.querySelector('span:not(.dot):not(.alert-badge)');
+        if (label) label.textContent = c.name;
+        tab.title = tab.title.replace(/^[^(]*/, `${c.name} `);
+      }
+    }
+    follow.configure(data.follow);
+  }
+
   /* ==================== BUILD TILES & WIRE EVENTS ==================== */
   for (const cam of CAMERAS) {
     const tile = new LiveCamTile(
       cam,
       (id) => setView(id),
       (id) => {
+        follow.stop();
         applyLayout('mosaic');
         setHeroCam(id);
       }
@@ -1479,12 +2003,14 @@
   for (const btn of document.querySelectorAll('.tab-btn[data-view]')) {
     btn.addEventListener('click', () => setView(btn.dataset.view));
   }
-  document.getElementById('btn-layout-mosaic').addEventListener('click', () => applyLayout('mosaic'));
-  document.getElementById('btn-layout-equal').addEventListener('click', () => applyLayout('equal'));
+  document.getElementById('btn-layout-mosaic').addEventListener('click', () => { follow.stop(); applyLayout('mosaic'); });
+  document.getElementById('btn-layout-equal').addEventListener('click', () => { follow.stop(); applyLayout('equal'); });
   for (const btn of document.querySelectorAll('[data-q]')) {
     btn.addEventListener('click', () => applyQuality(btn.dataset.q));
   }
   btnMuteAll.addEventListener('click', () => toggleTileAudio(null));
+  btnFollow.addEventListener('click', () => follow.toggle());
+  document.getElementById('btn-follow-stop').addEventListener('click', () => follow.stop());
   document.getElementById('btn-back-all').addEventListener('click', () => setView('all'));
   document.getElementById('btn-prev-cam').addEventListener('click', () => stepSoloCamera(-1));
   document.getElementById('btn-next-cam').addEventListener('click', () => stepSoloCamera(1));
@@ -1499,7 +2025,9 @@
   window.addEventListener('keydown', (ev) => {
     if (ev.target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(ev.target.tagName)) return;
     if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
-    if (ev.key === '0' || ev.key === 'Escape') setView('all');
+    if (ev.key === 'Escape' && follow.mode) follow.stop();
+    else if (ev.key === '0' || ev.key === 'Escape') setView('all');
+    else if (ev.key === 't' || ev.key === 'T') follow.toggle();
     else if (ev.key === '1') setView('front-door');
     else if (ev.key === '2') setView('tapo-c660');
     else if (ev.key === '3') setView('back-deck');
@@ -1536,6 +2064,15 @@
       quality: currentQuality,
       heroCamId,
       audioSolo: audioPlayer.activeCamId,
+      follow: {
+        mode: follow.mode,
+        cameras: [...follow.cams],
+        layoutFollow: gridView.classList.contains('layout-follow'),
+        bannerText: follow.mode ? followText.textContent : '',
+        trackerReady: Boolean(follow.tracker?.ready),
+        ...(follow.engine ? follow.engine.getState() : { status: 'idle' }),
+      },
+      names: Object.fromEntries(CAMERAS.map((c) => [c.id, c.name])),
       soloIframeSrc: soloFrame ? soloFrame.getAttribute('src') : null,
       tiles: Object.fromEntries(
         [...tiles.entries()].map(([id, t]) => [
@@ -1558,7 +2095,15 @@
     setView,
     applyQuality,
     applyLayout,
+    startFollow: (target) => follow.start(target || {}),
+    stopFollow: () => follow.stop(),
   };
+
+  fetch('./api/cameras', { cache: 'no-store' })
+    .then((r) => (r.ok ? r.json() : null))
+    .then(applyCatalog)
+    .catch(() => {});
+  follow.load().catch(() => {});
 
   // Boot from URL (?cam=... or #...)
   const qp = new URLSearchParams(location.search).get('cam');

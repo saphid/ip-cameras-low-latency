@@ -1384,6 +1384,66 @@ async function runTrackerR5Tests() {
   }
   console.log('  [PASS] R3e: HomeAssistantPTZ.setHwAutoTrack toggles independent switches & verifies read-back');
 
+  // Preset: HomeAssistantPTZ.moveToPreset only calls select_option for names HA lists
+  {
+    const haPtz = new HomeAssistantPTZ();
+    const calls = [];
+    haPtz.haRequest = async (reqPath, payload = null) => {
+      calls.push({ reqPath, payload });
+      if (reqPath === '/api/states/select.tapo_c660_move_to_preset') {
+        return { state: 'unknown', attributes: { options: ['Overview', 7, null] } };
+      }
+      if (reqPath === '/api/services/select/select_option') return [];
+      throw new Error(`Unexpected HA path ${reqPath}`);
+    };
+    assert.deepEqual(await haPtz.readPresetNames(), ['Overview']);
+
+    calls.length = 0;
+    const unknown = await haPtz.moveToPreset('Garage');
+    assert.equal(unknown.ok, false);
+    assert.equal(unknown.unknownPreset, true);
+    assert.ok(!calls.some((c) => c.reqPath.startsWith('/api/services/')), 'unknown preset must not call HA services');
+
+    calls.length = 0;
+    const cancelled = await haPtz.moveToPreset('Overview', { isCancelled: () => true });
+    assert.equal(cancelled.cancelled, true);
+    assert.ok(!calls.some((c) => c.reqPath.startsWith('/api/services/')), 'cancelled preset must not call HA services');
+
+    calls.length = 0;
+    const ok = await haPtz.moveToPreset('Overview');
+    assert.equal(ok.ok, true);
+    assert.equal(ok.preset, 'Overview');
+    const svc = calls.filter((c) => c.reqPath.startsWith('/api/services/'));
+    assert.deepEqual(svc, [{
+      reqPath: '/api/services/select/select_option',
+      payload: { entity_id: 'select.tapo_c660_move_to_preset', option: 'Overview' },
+    }]);
+
+    // select_option timeout: HA may still run it, so the outcome is unknown rather than failed
+    haPtz.haRequest = async (reqPath) => {
+      if (reqPath.startsWith('/api/states/')) return { state: 'unknown', attributes: { options: ['Overview'] } };
+      throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+    };
+    const timedOut = await haPtz.moveToPreset('Overview');
+    assert.equal(timedOut.ok, false);
+    assert.equal(timedOut.outcomeUnknown, true);
+
+    // Unavailable entity keeps its options in HA, but select_option would silently do nothing
+    haPtz.haRequest = async (reqPath, payload = null) => {
+      calls.push({ reqPath, payload });
+      if (reqPath.startsWith('/api/states/')) return { state: 'unavailable', attributes: { options: ['Overview'] } };
+      return [];
+    };
+    calls.length = 0;
+    await assert.rejects(haPtz.readPresetNames(), /unavailable/);
+    await assert.rejects(haPtz.moveToPreset('Overview'), /unavailable/);
+    assert.ok(!calls.some((c) => c.reqPath.startsWith('/api/services/')), 'unavailable preset entity must not call HA services');
+
+    const prefixed = new HomeAssistantPTZ({ entityPrefix: 'yard_cam' });
+    assert.equal(prefixed.presetSelectEntity, 'select.yard_cam_move_to_preset');
+  }
+  console.log('  [PASS] Preset: HomeAssistantPTZ.moveToPreset validates name against HA select options');
+
   // R3f (Round 3): Real HomeAssistantPTZ adapter with stubbed haRequest — read-back failure NEVER returns cached booleans
   {
     // Sub-case 1: Enabling succeeds in HA, read-back fails once, then recovers on rollback -> HW restored cleanly

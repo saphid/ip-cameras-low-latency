@@ -31,6 +31,14 @@ const DEFAULT_UNREACHABLE_COOLDOWN_MS = 15_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 4_000;
 const MAX_SOAP_RESPONSE_BYTES = 256 * 1024;
 const CONTINUOUS_MOVE_TIMEOUT_ISO = 'PT2S';
+// Measured-position refresh (read-only GetStatus) after motor commands settle
+const POSITION_REFRESH_MIN_INTERVAL_MS = 1000;
+const POSITION_SETTLE_RELATIVE_MS = 700; // RelativeMove step: motor done this long after the command returns
+const POSITION_SETTLE_LONG_MS = 2500; // preset / absolute swings
+const POSITION_SETTLE_CONTINUOUS_MS = 2200; // ContinuousMove runs until Stop or its PT2S camera-side timeout
+const POSITION_SETTLE_STOP_MS = 400;
+const POSITION_STABLE_EPS = 0.002; // two readings closer than this = the motor has stopped
+const POSITION_MAX_CHAINED_READS = 8; // keep re-reading a still-moving swing at most this many times
 
 // Tapo C210 mechanical travel: ~360 deg pan ([-1, 1] => 180 deg/unit), ~114 deg tilt ([-1, 1] => 57 deg/unit)
 export const C210_PAN_DEG_PER_UNIT = 180;
@@ -511,6 +519,8 @@ export class DirectOnvifPTZ {
     unreachableCooldownMs = DEFAULT_UNREACHABLE_COOLDOWN_MS,
     requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
     maxResponseBytes = MAX_SOAP_RESPONSE_BYTES,
+    positionRefresh = true,
+    positionRefreshMinIntervalMs = POSITION_REFRESH_MIN_INTERVAL_MS,
   } = {}) {
     this.host = host;
     this.port = port;
@@ -551,11 +561,121 @@ export class DirectOnvifPTZ {
     this._manualMoveSupported = false;
     this._stopSupported = false;
     this._lastPosition = null;
+    this._lastPositionAt = 0; // wall-clock ms when the GetStatus that measured _lastPosition was sent
     this._presets = [];
+
+    // Position freshness: every motor command pushes _motionUntil out; a reading taken before it is stale.
+    this._lastMotionAt = 0;
+    this._motionUntil = 0;
+    this._positionRefresh = Boolean(positionRefresh);
+    this._positionRefreshMinIntervalMs = Math.max(100, Number(positionRefreshMinIntervalMs) || POSITION_REFRESH_MIN_INTERVAL_MS);
+    this._positionRefreshTimer = null;
+    this._positionRefreshDue = 0;
+    this._positionRefreshAt = 0; // last background GetStatus start
+    this._positionRefreshInFlight = false;
+    this._positionChainedReads = 0;
+    this._lastMotionLong = false; // last motion was a preset/absolute/fallback swing (re-read until it stops)
+    this.positionRefreshes = 0;
+    // Optional observer: ({ settleMs, follow }) on every motor command sent (FrigatePersonTracker uses it to open a
+    // new visual-follow epoch for moves it did not command itself).
+    this.onMotion = null;
 
     // Single-flight move scheduler with latest-pending slot
     this._moveInFlight = false;
     this._pendingMove = null;
+  }
+
+  _storePosition(pos, measuredAt) {
+    if (!pos) return;
+    this._lastPosition = pos;
+    this._lastPositionAt = measuredAt;
+  }
+
+  /** A motor command was dispatched: readings taken before it settles are stale. */
+  _noteMotion(settleMs, { follow = false, long = false } = {}) {
+    const now = Date.now();
+    this._lastMotionAt = now;
+    this._motionUntil = Math.max(this._motionUntil, now + settleMs);
+    this._lastMotionLong = Boolean(long);
+    this._positionChainedReads = 0;
+    if (typeof this.onMotion === 'function') {
+      try { this.onMotion({ settleMs, follow: Boolean(follow) }); } catch {}
+    }
+  }
+
+  /**
+   * Measured position plus its age. positionStale is true when there is no reading, when a motor command was sent
+   * after (or settled after) the reading was taken, or when a refresh is already queued for that reason.
+   */
+  positionTelemetry(now = Date.now()) {
+    const pos = this._lastPosition || null;
+    const at = pos && this._lastPositionAt > 0 ? this._lastPositionAt : null;
+    return {
+      position: pos,
+      positionAt: at,
+      positionAgeMs: at ? Math.max(0, now - at) : null,
+      positionStale: !pos || !at || at < this._motionUntil,
+    };
+  }
+
+  /**
+   * Queue one read-only GetStatus once the motor has settled (coalesced, at most one per
+   * positionRefreshMinIntervalMs, deferred while a step move is in flight). Never sends a motor command.
+   */
+  schedulePositionRefresh(delayMs = 0) {
+    if (!this._positionRefresh || this._closing) return;
+    const now = Date.now();
+    const due = Math.max(
+      now + Math.max(0, Number(delayMs) || 0),
+      this._motionUntil + 100,
+      this._positionRefreshAt + this._positionRefreshMinIntervalMs
+    );
+    if (this._positionRefreshTimer && due <= this._positionRefreshDue) return;
+    if (this._positionRefreshTimer) clearTimeout(this._positionRefreshTimer);
+    this._positionRefreshDue = due;
+    this._positionRefreshTimer = setTimeout(() => this._runPositionRefresh(), Math.max(0, due - now));
+    this._positionRefreshTimer.unref?.();
+  }
+
+  async _runPositionRefresh() {
+    this._positionRefreshTimer = null;
+    if (this._closing) return;
+    const now = Date.now();
+    if (this.busy || this._moveInFlight || this._positionRefreshInFlight || now < this._motionUntil + 100) {
+      this.schedulePositionRefresh(250);
+      return;
+    }
+    if (!this._canTryDirect()) return;
+    const prev = this._lastPosition;
+    this._positionRefreshInFlight = true;
+    this._positionRefreshAt = now;
+    this.positionRefreshes++;
+    // Background read: on failure the reading just stays stale. Unlike getStatus() it never touches connection,
+    // cooldown or backoff state, so it cannot slow or divert follow moves.
+    let pos = null;
+    try {
+      const sentAt = Date.now();
+      const res = await this._soapRequest(
+        `<tptz:GetStatus><tptz:ProfileToken>${xmlEscape(this.profileToken)}</tptz:ProfileToken></tptz:GetStatus>`,
+        { expectedTag: 'GetStatusResponse' }
+      );
+      pos = parseOnvifPosition(res.body);
+      if (pos && !this._closing) this._storePosition(pos, sentAt);
+    } catch {
+      pos = null;
+    } finally {
+      this._positionRefreshInFlight = false;
+    }
+    if (!pos) return;
+    // A slow swing (preset/absolute) may still be moving: re-read until two readings agree.
+    const moved = !prev ||
+      Math.abs(pos.x - prev.x) > POSITION_STABLE_EPS ||
+      Math.abs(pos.y - prev.y) > POSITION_STABLE_EPS;
+    if (this._lastMotionLong && moved && Date.now() - this._lastMotionAt < 20_000 &&
+        this._positionChainedReads < POSITION_MAX_CHAINED_READS) {
+      this._positionChainedReads++;
+      this.schedulePositionRefresh(this._positionRefreshMinIntervalMs);
+    }
   }
 
   get circuitOpen() {
@@ -765,6 +885,7 @@ export class DirectOnvifPTZ {
     if (!this._warmUpPromise) {
       this._warmUpPromise = (async () => {
         try {
+          const sentAt = Date.now();
           const res = await this._soapRequest(
             `<tptz:GetStatus><tptz:ProfileToken>${xmlEscape(this.profileToken)}</tptz:ProfileToken></tptz:GetStatus>`,
             { expectedTag: 'GetStatusResponse' }
@@ -772,8 +893,7 @@ export class DirectOnvifPTZ {
           this._connected = true;
           this._lastRttMs = res.rttMs;
           this._lastError = null;
-          const pos = parseOnvifPosition(res.body);
-          if (pos) this._lastPosition = pos;
+          this._storePosition(parseOnvifPosition(res.body), sentAt);
           return {
             ok: true,
             connected: true,
@@ -824,6 +944,7 @@ export class DirectOnvifPTZ {
       return { ok: false, error: this.circuitOpen ? 'Auth circuit breaker open' : 'Camera unreachable' };
     }
     try {
+      const sentAt = Date.now();
       const [nodesRes, presetsRes, statusRes] = await Promise.all([
         this._soapRequest('<tptz:GetNodes/>', { expectedTag: 'GetNodesResponse' }),
         this._soapRequest(
@@ -854,8 +975,7 @@ export class DirectOnvifPTZ {
         this._presets = parseOnvifPresets(presetsRes.body);
       }
       if (statusRes?.body) {
-        const pos = parseOnvifPosition(statusRes.body);
-        if (pos) this._lastPosition = pos;
+        this._storePosition(parseOnvifPosition(statusRes.body), sentAt);
       }
       this._capabilities = {
         transport: 'direct-onvif',
@@ -897,6 +1017,7 @@ export class DirectOnvifPTZ {
       };
     }
     try {
+      const sentAt = Date.now();
       const res = await this._soapRequest(
         `<tptz:GetStatus><tptz:ProfileToken>${xmlEscape(this.profileToken)}</tptz:ProfileToken></tptz:GetStatus>`,
         { expectedTag: 'GetStatusResponse' }
@@ -917,12 +1038,13 @@ export class DirectOnvifPTZ {
           error: 'ONVIF status missing position',
         };
       }
-      this._lastPosition = pos;
+      this._storePosition(pos, sentAt);
       return {
         ok: true,
         connected: true,
         measured: true,
         position: pos,
+        positionAt: sentAt,
         rttMs: res.rttMs,
         transport: 'direct-onvif',
       };
@@ -980,6 +1102,7 @@ export class DirectOnvifPTZ {
 
     if (this._canTryDirect()) {
       try {
+        this._noteMotion(POSITION_SETTLE_LONG_MS, { long: true });
         const res = await this._soapRequest(
           `<tptz:GotoPreset>` +
           `<tptz:ProfileToken>${xmlEscape(this.profileToken)}</tptz:ProfileToken>` +
@@ -990,6 +1113,7 @@ export class DirectOnvifPTZ {
         this._connected = true;
         this._lastRttMs = res.rttMs;
         this._lastError = null;
+        this.schedulePositionRefresh();
         return { ok: true, token, name, rttMs: res.rttMs, transport: 'direct-onvif' };
       } catch (err) {
         this._recordError(err);
@@ -1003,7 +1127,10 @@ export class DirectOnvifPTZ {
       return { ok: false, cancelled: true, transport: 'direct-onvif' };
     }
     if (this.fallbackPtz && typeof this.fallbackPtz.gotoPreset === 'function') {
-      return this.fallbackPtz.gotoPreset(name, cancelledFn ? { isCancelled: cancelledFn } : {});
+      this._noteMotion(POSITION_SETTLE_LONG_MS, { long: true });
+      const fb = await this.fallbackPtz.gotoPreset(name, cancelledFn ? { isCancelled: cancelledFn } : {});
+      this.schedulePositionRefresh();
+      return fb;
     }
     return { ok: false, error: this._lastError || 'GotoPreset failed' };
   }
@@ -1018,6 +1145,7 @@ export class DirectOnvifPTZ {
       return { ok: false, dispatched: false, transport: 'direct-onvif', error: 'Direct ONVIF unavailable' };
     }
     try {
+      this._noteMotion(POSITION_SETTLE_LONG_MS, { long: true });
       const res = await this._soapRequest(
         `<tptz:AbsoluteMove>` +
         `<tptz:ProfileToken>${xmlEscape(this.profileToken)}</tptz:ProfileToken>` +
@@ -1030,6 +1158,7 @@ export class DirectOnvifPTZ {
       this._lastRttMs = res.rttMs;
       this._lastError = null;
       // R13: Do NOT overwrite _lastPosition with requested target; keep _lastPosition strictly measured
+      this.schedulePositionRefresh();
       return { ok: true, requestedPosition: { x: tx, y: ty }, rttMs: res.rttMs, transport: 'direct-onvif' };
     } catch (err) {
       this._recordError(err);
@@ -1106,10 +1235,12 @@ export class DirectOnvifPTZ {
     } finally {
       this._moveInFlight = false;
       this.busy = false;
+      this.schedulePositionRefresh();
     }
   }
 
-  async _executeSingleMove({ x, y, isCancelled = null }) {
+  async _executeSingleMove({ x, y, isCancelled = null, spec = {} }) {
+    const follow = spec?.motionSource === 'follow';
     const moved = formatMovedLabels(x, y);
     if (isCancelled?.()) {
       return { ok: false, cancelled: true, moved: [], transport: 'direct-onvif' };
@@ -1119,6 +1250,7 @@ export class DirectOnvifPTZ {
       const tx = clamp((x / C210_PAN_DEG_PER_UNIT) * this.panAxisSign, -1, 1);
       const ty = clamp((y / C210_TILT_DEG_PER_UNIT) * this.tiltAxisSign, -1, 1);
       try {
+        this._noteMotion(POSITION_SETTLE_RELATIVE_MS, { follow });
         const res = await this._soapRequest(
           `<tptz:RelativeMove>` +
           `<tptz:ProfileToken>${xmlEscape(this.profileToken)}</tptz:ProfileToken>` +
@@ -1161,6 +1293,7 @@ export class DirectOnvifPTZ {
         return { ok: false, cancelled: true, moved: [], transport: 'direct-onvif' };
       }
       const t0 = performance.now();
+      this._noteMotion(POSITION_SETTLE_LONG_MS, { follow, long: true });
       const legacy = deltaToLegacyArgs(x, y);
       const fbArgs = isCancelled ? { ...legacy, isCancelled } : legacy;
       const fbRes = await this.fallbackPtz.move(fbArgs);
@@ -1219,6 +1352,7 @@ export class DirectOnvifPTZ {
     const vx = clamp((xs / 100) * this.panAxisSign, -1, 1);
     const vy = clamp((ys / 100) * this.tiltAxisSign, -1, 1);
     try {
+      this._noteMotion(POSITION_SETTLE_CONTINUOUS_MS);
       const res = await this._soapRequest(
         `<tptz:ContinuousMove>` +
         `<tptz:ProfileToken>${xmlEscape(this.profileToken)}</tptz:ProfileToken>` +
@@ -1318,6 +1452,9 @@ export class DirectOnvifPTZ {
       if (this._velocitySpaceAdvertised) {
         this._manualMoveSupported = true;
       }
+      // A confirmed Stop ends continuous motion: the motor is still within POSITION_SETTLE_STOP_MS of rest.
+      this._motionUntil = Math.min(this._motionUntil, Date.now() + POSITION_SETTLE_STOP_MS);
+      if (this._lastMotionAt > this._positionRefreshAt) this.schedulePositionRefresh();
       return { ok: true, rttMs: res.rttMs, transport: 'direct-onvif' };
     } catch (err) {
       this._recordError(err);
@@ -1375,6 +1512,7 @@ export class DirectOnvifPTZ {
 
   async revoke() {
     this._closing = true;
+    if (this._positionRefreshTimer) { clearTimeout(this._positionRefreshTimer); this._positionRefreshTimer = null; }
     this._connected = false;
     if (this.fallbackPtz && typeof this.fallbackPtz.revoke === 'function') {
       await this.fallbackPtz.revoke().catch(() => {});

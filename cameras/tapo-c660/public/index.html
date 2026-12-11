@@ -523,6 +523,12 @@
       text-transform: uppercase;
       color: #cbd5e1;
     }
+    /* Outside the grid, left of the bottom row: never shifts the other pad buttons or rises under the top bar */
+    #pad-preset {
+      position: absolute;
+      right: calc(100% + 10px);
+      bottom: 0;
+    }
     .pad-btn:active { transform: scale(0.92); }
     .pad-btn.active {
       background: rgba(16, 185, 129, 0.32);
@@ -643,6 +649,9 @@
       </div>
 
       <div class="pad-actions">
+        <button id="pad-preset" class="pad-btn feature-hidden" type="button" title="Move camera to its saved preset">
+          📍<span>Preset</span>
+        </button>
         <button id="pad-follow" class="pad-btn" type="button" title="Lock & Follow nearest person (or tap a person on screen)">
           🎯<span>Follow</span>
         </button>
@@ -749,6 +758,7 @@
     const padNpu = document.getElementById('pad-npu');
     const padAutotrack = document.getElementById('pad-autotrack');
     const padStop = document.getElementById('pad-stop');
+    const padPreset = document.getElementById('pad-preset');
     const padZoom = document.getElementById('pad-zoom');
     const volSlider = document.getElementById('vol-slider');
     const streamBtns = [...document.querySelectorAll('button[data-stream]')];
@@ -3081,6 +3091,33 @@
       }
     });
 
+    // One-tap saved preset (e.g. "Overview"); shown only when the camera has the configured preset.
+    let presetName = null;
+    async function loadPresetButton() {
+      try {
+        const r = await fetch('./api/ptz/presets', { cache: 'no-store' });
+        const st = r.ok ? await r.json() : null;
+        if (!st?.available || typeof st.preset !== 'string') return;
+        presetName = st.preset;
+        padPreset.querySelector('span').textContent = presetName;
+        padPreset.title = `Move camera to its saved "${presetName}" view`;
+        padPreset.classList.remove('feature-hidden');
+      } catch {}
+    }
+
+    padPreset.addEventListener('click', async () => {
+      if (!presetName || padPreset.disabled) return;
+      padPreset.disabled = true;
+      showToast(`Moving to ${presetName}…`);
+      try {
+        const res = await postJson('./api/ptz/preset', { name: presetName });
+        if (res.ok) showToast(`Camera → ${presetName}`);
+        else showCmdFailureToast(res, `${presetName} failed`);
+      } finally {
+        padPreset.disabled = false;
+      }
+    });
+
     padAutotrack.addEventListener('click', async () => {
       const next = !trackerState.hwAutoTrack;
       const res = await sendControlCmd({ type: 'hw_autotrack', enabled: next });
@@ -3245,6 +3282,7 @@
         currentMode = currentMode === '720p-webrtc' ? '720p' : '4k';
       }
       mountStream(currentMode);
+      loadPresetButton();
     }
 
     /* ===================== BARE MODE + PARENT MESSAGE API ===================== */

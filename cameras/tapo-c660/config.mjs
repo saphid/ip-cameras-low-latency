@@ -216,6 +216,7 @@ export function loadConfig(env = process.env, { envFile = null, repoRoot = REPO_
   const haUrl = parseOptionalUrl(merged.HA_URL, ['http:', 'https:']);
   const haToken = (merged.HA_TOKEN || '').trim() || null;
   const haEntityPrefix = (merged.HA_ENTITY_PREFIX || 'tapo_c660').trim() || 'tapo_c660';
+  const ptzPresetName = String(merged.PTZ_PRESET_NAME || 'Overview').trim().slice(0, 64) || 'Overview';
 
   const port = parseIntOr(merged.PORT, 8865);
   const bindHost = (merged.BIND_HOST || '127.0.0.1').trim() || '127.0.0.1';
@@ -247,6 +248,7 @@ export function loadConfig(env = process.env, { envFile = null, repoRoot = REPO_
     haUrl,
     haToken,
     haEntityPrefix,
+    ptzPresetName,
     port,
     bindHost,
     allowedOriginsRaw,
