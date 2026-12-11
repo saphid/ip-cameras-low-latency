@@ -20,6 +20,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
+import { upgradeWebSocket } from '../raw_ws.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FFMPEG_BIN = process.env.FFMPEG_BIN || 'ffmpeg';
@@ -248,6 +249,41 @@ async function runOfflineE2E() {
     });
   });
 
+  // 3b. Test-owned loopback mock Frigate REST: no detections until the visual-follow phase publishes a person.
+  //     The box drifts by <1 px per poll so the viewer sees genuinely new detections (as a real detector would).
+  let frigatePerson = null;
+  let frigatePolls = 0;
+  const mockFrigateServer = http.createServer((req, res) => {
+    res.writeHead(req.url?.startsWith('/api/events') ? 200 : 404, { 'Content-Type': 'application/json' });
+    if (!req.url?.startsWith('/api/events') || !frigatePerson) { res.end('[]'); return; }
+    frigatePolls++;
+    const [x, y, w, h] = frigatePerson.box;
+    const jitter = (frigatePolls % 2) * 0.0015;
+    res.end(JSON.stringify([{ id: frigatePerson.id, label: 'person', data: { box: [x + jitter, y, w, h], score: 0.9 } }]));
+  });
+  // Mock Frigate WS: 'events' updates with frame_time (as real Frigate sends), pixel boxes at 640x360, 2 fps like the
+  // live pipeline, each box describing a frame captured FRIGATE_E2E_LAG_MS before it arrives. (The mock camera's video
+  // does not pan when the PTZ moves, so the 1.1 s-lag walk with a moving camera is covered by test_visual_walk_sim.mjs.)
+  const FRIGATE_E2E_LAG_MS = 300;
+  const frigateWsClients = new Set();
+  mockFrigateServer.on('upgrade', (req, sock, head) => {
+    const ws = upgradeWebSocket(req, sock, head);
+    if (!ws) return;
+    frigateWsClients.add(ws);
+    ws.onClose(() => frigateWsClients.delete(ws));
+  });
+  const frigateWsTimer = setInterval(() => {
+    if (!frigatePerson) return;
+    const [x, y, w, h] = frigatePerson.box;
+    const after = {
+      id: frigatePerson.id, camera: 'tapo_c210', label: 'person', score: 0.9, current_zones: [],
+      frame_time: (Date.now() - FRIGATE_E2E_LAG_MS) / 1000,
+      box: [Math.round(x * 640), Math.round(y * 360), Math.round((x + w) * 640), Math.round((y + h) * 360)],
+    };
+    const msg = JSON.stringify({ topic: 'events', payload: JSON.stringify({ type: 'update', before: after, after }) });
+    for (const ws of frigateWsClients) { try { ws.sendText(msg); } catch {} }
+  }, 500);
+
   // 4. R5: Test-owned loopback Mock go2rtc server — assert ZERO calls during raw-only startup + shutdown!
   const go2rtcRequests = [];
   const mockGo2rtcServer = http.createServer((req, res) => {
@@ -261,11 +297,13 @@ async function runOfflineE2E() {
     new Promise((r) => mockOnvifServer.listen(0, '127.0.0.1', r)),
     new Promise((r) => mockHaServer.listen(0, '127.0.0.1', r)),
     new Promise((r) => mockGo2rtcServer.listen(0, '127.0.0.1', r)),
+    new Promise((r) => mockFrigateServer.listen(0, '127.0.0.1', r)),
   ]);
   const streamPort = mockStreamServer.address().port;
   const onvifPort = mockOnvifServer.address().port;
   const haPort = mockHaServer.address().port;
   const go2rtcPort = mockGo2rtcServer.address().port;
+  const frigatePort = mockFrigateServer.address().port;
 
   const srv = spawn(process.execPath, [path.join(__dirname, '..', 'server.mjs')], {
     env: {
@@ -281,7 +319,10 @@ async function runOfflineE2E() {
       GO2RTC_RTSP_PORT: '1',
       GO2RTC_MANAGED: '0',
       FRIGATE_CONFIG: mockCfgPath,
-      FRIGATE_TRACKER_DISABLED: '1',
+      FRIGATE_TRACKER_DISABLED: '0',
+      FRIGATE_HTTP: `http://127.0.0.1:${frigatePort}`,
+      FRIGATE_WS: `ws://127.0.0.1:${frigatePort}/ws`,
+      VISUAL_FOLLOW: '1',
       DISABLE_CMD_FALLBACK: '1',
       IDLE_SHUTDOWN_MS: '350',
     },
@@ -329,6 +370,9 @@ async function runOfflineE2E() {
     mockOnvifServer.close();
     mockHaServer.close();
     mockGo2rtcServer.close();
+    mockFrigateServer.close();
+    clearInterval(frigateWsTimer);
+    for (const ws of frigateWsClients) { try { ws.close(); } catch {} }
     fs.rmSync(tmpDir, { recursive: true, force: true });
     return;
   }
@@ -398,6 +442,69 @@ async function runOfflineE2E() {
   });
   assert.ok(nonZeroPixels > 50, `Expected non-blank canvas pixels, got ${nonZeroPixels}`);
 
+  // Visual follow: a published person -> software follow -> the page's mean-shift tracker reports boxes over the
+  // control WS -> the server steers from them (RelativeMove) -> viewer closes -> Frigate fallback.
+  await page.click('button[data-zoom="1"]').catch(() => {});
+  frigatePerson = { id: 'e2e_person', box: [0.05, 0.2, 0.12, 0.35] }; // a testsrc2 region the contrast guard accepts
+  await page.waitForFunction(() => {
+    const s = window.__viewerState();
+    return s.visualFollow && s.visualFollow.active === false;
+  }, undefined, { timeout: 3000 });
+  // Keep an extra tracker listener (SSE) so follow survives the page closing, like a second viewer would.
+  const sseAbort = new AbortController();
+  const sseRes = await fetch(`${baseUrl}/api/tracker/events`, { signal: sseAbort.signal });
+  assert.equal(sseRes.status, 200);
+  const sseDrain = (async () => { try { for await (const _ of sseRes.body) { /* drain */ } } catch {} })();
+  await page.waitForFunction(() => document.querySelectorAll('.person-box').length > 0, undefined, { timeout: 8000 });
+  await page.waitForFunction(async () => {
+    const r = await fetch('./api/tracker/state').then((x) => x.json());
+    return r.objects.some((o) => o.id === 'e2e_person');
+  }, undefined, { timeout: 6000, polling: 250 });
+  const relBefore = onvifActions.filter((a) => a.action === 'RelativeMove').length;
+  // With visual follow enabled the viewer keeps a short frame history (full rate once a person is in view), so a follow
+  // can seed from the frame its lagged Frigate box describes.
+  await page.waitForFunction(() => window.__viewerState().visualFollow.armed === true, undefined, { timeout: 6000 });
+  const followClickAt = Date.now();
+  await page.evaluate(() => document.getElementById('pad-follow').click());
+  await page.waitForFunction(() => /Following|Searching/.test(document.getElementById('follow-text').textContent)
+    && !document.getElementById('follow-banner').classList.contains('hidden'), undefined, { timeout: 4000 });
+  try {
+    await page.waitForFunction(() => window.__viewerState().visualFollow.active === true, undefined, { timeout: 4000 });
+  } catch (err) {
+    const dbg = await page.evaluate(() => ({ vf: window.__viewerState().visualFollow, banner: document.getElementById('follow-text').textContent }));
+    const srvState = await fetch(`${baseUrl}/api/tracker/state`).then((r) => r.json());
+    throw new Error(`visual follow never activated: page=${JSON.stringify(dbg)} server.follow=${JSON.stringify(srvState.follow)} server.vf=${JSON.stringify(srvState.visualFollow)} lastAck=${JSON.stringify(await page.evaluate(() => window.__viewerState().lastPtzAck))}`);
+  }
+  assert.equal(await page.evaluate(() => window.__viewerState().visualFollow.loadFailed), false, 'follow_engine.mjs must load');
+  const waitVf = async (fn, label) => {
+    try {
+      await page.waitForFunction(fn, undefined, { timeout: 12000, polling: 200 });
+    } catch {
+      const vf = await page.evaluate(() => window.__viewerState().visualFollow);
+      const srvState = await fetch(`${baseUrl}/api/tracker/state`).then((r) => r.json());
+      throw new Error(`${label}: page=${JSON.stringify(vf)} server.follow=${JSON.stringify(srvState.follow)} objects=${JSON.stringify(srvState.objects)}`);
+    }
+  };
+  await waitVf(() => {
+    const v = window.__viewerState().visualFollow;
+    return v.sent >= 1 && v.server && v.server.accepted >= 1;
+  }, 'viewer never reported an accepted visual box');
+  await waitVf(() => {
+    const v = window.__viewerState().visualFollow;
+    return v.server && v.server.visualSteps >= 1;
+  }, 'server never stepped from a visual box');
+  const engagedMs = Date.now() - followClickAt;
+  const vfOpen = await page.evaluate(() => window.__viewerState().visualFollow);
+  // Checks the page wiring (module load, frame history, time-aligned seed, reports). Mapping a lock across a camera
+  // move cannot be checked here because the mock video never pans; test_visual_walk_sim.mjs covers that.
+  assert.ok(engagedMs < 4000, `visual steering engaged ${engagedMs} ms after follow start (2 fps, ${FRIGATE_E2E_LAG_MS} ms-late boxes)`);
+  assert.ok(vfOpen.alignedSeeds >= 1, 'seeded on the history frame matching the lagged box');
+  assert.ok(Math.abs(vfOpen.server.frigateLagMs - FRIGATE_E2E_LAG_MS) < 200, `server measured Frigate lag ${vfOpen.server.frigateLagMs}`);
+  assert.equal(vfOpen.server.viewer?.seeded, true, 'leader reports it is tracking');
+  assert.ok(onvifActions.filter((a) => a.action === 'RelativeMove').length > relBefore, 'visual follow must dispatch ONVIF RelativeMove');
+  assert.ok(vfOpen.motionSeq >= 1, 'viewer tracked the motion epoch');
+  assert.equal(vfOpen.server.leader, true);
+
   const st = await page.evaluate(() => window.__viewerState());
   assert.equal(st.decodeErrorCount, 0);
   assert.equal(st.audioCodec, 'pcma');
@@ -406,6 +513,21 @@ async function runOfflineE2E() {
 
   await page.close();
   await browser.close();
+  // Viewer gone: leadership released, follow continues on the remaining listener using Frigate boxes.
+  {
+    const deadline = Date.now() + 8000;
+    let vs = null;
+    while (Date.now() < deadline) {
+      vs = (await fetch(`${baseUrl}/api/tracker/state`).then((r) => r.json())).visualFollow;
+      if (vs.source === 'frigate' && vs.frigateSteps > 0 && vs.leader === false) break;
+      await sleep(200);
+    }
+    assert.ok(vs && vs.source === 'frigate' && vs.leader === false, `fallback to Frigate after viewer close: ${JSON.stringify(vs)}`);
+    var vfClosed = vs;
+  }
+  sseAbort.abort();
+  await sseDrain;
+  frigatePerson = null;
   await sleep(600);
   assert.equal(activeCamConns, 0, 'Camera stream connection must close cleanly after idle');
 
@@ -420,8 +542,12 @@ async function runOfflineE2E() {
   mockOnvifServer.close();
   mockHaServer.close();
   mockGo2rtcServer.close();
+  mockFrigateServer.close();
+  clearInterval(frigateWsTimer);
+  for (const ws of frigateWsClients) { try { ws.close(); } catch {} }
   fs.rmSync(tmpDir, { recursive: true, force: true });
 
+  console.log(`PASS offline visual-follow E2E: engagedMs=${engagedMs} viewerSent=${vfOpen.sent} accepted=${vfOpen.server.accepted} visualSteps=${vfOpen.server.visualSteps} alignedSeeds=${vfOpen.alignedSeeds} frigateLagMs=${vfOpen.server.frigateLagMs} motionSeq=${vfOpen.motionSeq} afterClose source=${vfClosed.source} frigateSteps=${vfClosed.frigateSteps}`);
   console.log(`PASS offline E2E Chrome test: frames=${st.framesPresented} ${st.width}x${st.height} audio=${st.audioCodec}/${st.audioSampleRate}Hz mode=${st.audioMode} rendered=${st.renderedSamples} snapJpeg=${snapBuf.length}B go2rtcCalls=0 errors=0 idleTeardown=ok`);
 }
 

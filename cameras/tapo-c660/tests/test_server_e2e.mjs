@@ -31,7 +31,9 @@ import { loadConfig } from '../config.mjs';
 import { splitAnnexB } from '../raw_stream_hub.mjs';
 import { FrigatePersonTracker } from '../ptz_tracker.mjs';
 import {
+  createMotorControl,
   createOriginPolicy,
+  createPresetControl,
   createWsClient,
   enforceClientBackpressure,
   sendWsJson,
@@ -422,6 +424,88 @@ async function runUnitChecks() {
   assert.equal(tr.follow, null);
   tr.stop();
   console.log('  [PASS] Origin policy, WS backpressure, standalone tracker, signed axes & NPU handoff');
+
+  // Preset control: availability cache, motor ownership, name validation & status codes
+  {
+    let t = 1000;
+    let reads = 0;
+    let presets = ['Overview'];
+    const moveCalls = [];
+    let moveImpl = async (name) => (presets.includes(name)
+      ? { ok: true, preset: name, presets, transport: 'ha' }
+      : { ok: false, unknownPreset: true, error: `Unknown preset "${name}"`, presets });
+    const fakeHa = {
+      async readPresetNames() { reads++; return presets; },
+      async moveToPreset(name, opts) { moveCalls.push({ name, opts }); return moveImpl(name, opts); },
+    };
+    let stopCalls = 0;
+    const fakeTracker = { follow: { id: 'p1' }, async stopFollow() { stopCalls++; this.follow = null; } };
+    const mc = createMotorControl();
+    const pc = createPresetControl({ ha: fakeHa, tracker: fakeTracker, motorControl: mc, presetName: 'Overview', cacheMs: 500, now: () => t });
+
+    assert.deepEqual(await pc.list(), { ok: true, preset: 'Overview', available: true }, 'list exposes only availability, not every preset name');
+    await pc.list();
+    assert.equal(reads, 1, 'preset list is cached');
+    t += 600;
+    presets = ['Gate'];
+    assert.equal((await pc.list()).available, false, 'missing configured preset hides the button');
+    assert.equal(reads, 2);
+    presets = ['Overview'];
+
+    assert.equal((await pc.move('')).status, 400);
+    assert.equal((await pc.move({ name: 'Overview' })).status, 400);
+    assert.equal((await pc.move('x'.repeat(65))).status, 400);
+    assert.equal(moveCalls.length, 0);
+
+    const genBefore = mc.gen;
+    const ok = await pc.move(' Overview ');
+    assert.equal(ok.status, 200);
+    assert.deepEqual(ok.body, { ok: true, preset: 'Overview', transport: 'ha' });
+    assert.equal(mc.gen, genBefore + 1, 'preset bumps motor generation like a manual move');
+    assert.equal(stopCalls, 1, 'preset stops software follow first');
+    assert.equal(moveCalls[0].name, 'Overview');
+    assert.equal(moveCalls[0].opts.isCancelled(), false);
+    mc.gen++;
+    assert.equal(moveCalls[0].opts.isCancelled(), true, 'a newer motor command supersedes the preset');
+
+    assert.equal((await pc.move('Garage')).status, 404);
+    assert.equal((await pc.move('Overview', { isCancelled: () => true })).status, 409);
+    moveImpl = async (_n, opts) => { mc.gen++; return opts.isCancelled() ? { ok: false, cancelled: true, error: 'Superseded' } : { ok: true }; };
+    assert.equal((await pc.move('Overview')).status, 409);
+    moveImpl = async () => ({ ok: false, outcomeUnknown: true, error: 'Home Assistant timed out' });
+    const unknownOutcome = await pc.move('Overview');
+    assert.equal(unknownOutcome.status, 504);
+    assert.equal(unknownOutcome.body.outcomeUnknown, true, 'a timed-out HA call is reported as outcome unknown, not failed');
+
+    const noHa = createPresetControl({ ha: null, tracker: fakeTracker, motorControl: mc, presetName: 'Overview' });
+    assert.deepEqual(await noHa.list(), { ok: true, preset: 'Overview', available: false });
+    assert.equal((await noHa.move('Overview')).status, 503);
+
+    // HA failures: shared in-flight read, short error cache, thrown move -> 502
+    let brokenReads = 0;
+    let bt = 0;
+    const brokenHa = createPresetControl({
+      ha: {
+        async readPresetNames() { brokenReads++; await sleep(5); throw new Error('HA down'); },
+        async moveToPreset() { throw new Error('HA /api/services/select/select_option failed (500)'); },
+      },
+      tracker: fakeTracker, motorControl: mc, presetName: 'Overview', errorCacheMs: 100, now: () => bt,
+    });
+    const [b1, b2] = await Promise.all([brokenHa.list(), brokenHa.list()]);
+    assert.equal(brokenReads, 1, 'concurrent list() calls share one HA read');
+    assert.equal(b1.available, false);
+    assert.equal(b1.ok, false);
+    assert.equal(b2.error, 'HA down');
+    await brokenHa.list();
+    assert.equal(brokenReads, 1, 'HA errors are cached briefly');
+    bt += 150;
+    await brokenHa.list();
+    assert.equal(brokenReads, 2, 'error cache expires');
+    const thrown = await brokenHa.move('Overview');
+    assert.equal(thrown.status, 502);
+    assert.match(thrown.body.error, /select_option failed/);
+  }
+  console.log('  [PASS] Preset control: cached availability, follow stop, generation cancel, 400/404/409/503');
 }
 
 function countChildDaemons(parentPid) {
@@ -564,6 +648,35 @@ async function main() {
     });
     assert.equal(postStop.status, 200);
 
+    // Preset endpoints: CSRF guard, and standalone (no HA) reports unavailable / 503
+    const presetNoOrigin = await fetch(`${baseUrl}/api/ptz/preset`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Overview' }),
+    });
+    assert.equal(presetNoOrigin.status, 403);
+    const presetEvil = await fetch(`${baseUrl}/api/ptz/preset`, {
+      method: 'POST',
+      headers: { Origin: 'https://evil.example', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Overview' }),
+    });
+    assert.equal(presetEvil.status, 403);
+    const presetBadJson = await fetch(`${baseUrl}/api/ptz/preset`, {
+      method: 'POST',
+      headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+      body: '{',
+    });
+    assert.equal(presetBadJson.status, 400);
+    const presetNoHa = await fetch(`${baseUrl}/api/ptz/preset`, {
+      method: 'POST',
+      headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Overview' }),
+    });
+    assert.equal(presetNoHa.status, 503);
+    assert.deepEqual(await (await fetch(`${baseUrl}/api/ptz/presets`)).json(), {
+      ok: true, preset: 'Overview', available: false,
+    });
+
     const statusRes = await fetch(`${baseUrl}/api/status`);
     assert.equal(statusRes.status, 200);
     const statusText = await statusRes.text();
@@ -624,7 +737,43 @@ async function main() {
         btn1080Hidden: document.querySelector('button[data-stream="1080p"]').classList.contains('feature-hidden'),
         btnMseHidden: document.querySelector('button[data-stream="4k-mse"]').classList.contains('feature-hidden'),
         peopleHidden: document.getElementById('people-pill').classList.contains('feature-hidden'),
+        presetHidden: document.getElementById('pad-preset').classList.contains('feature-hidden'),
       }));
+      assert.equal(uiFlags.presetHidden, true, 'preset button hidden when the preset is unavailable');
+      const stopBoxNoPreset = await page.locator('#pad-stop').boundingBox();
+
+      // Preset available (HA mocked at the route level): button shows, STOP keeps its place, tap POSTs the name
+      {
+        const presetPage = await context.newPage();
+        const presetBodies = [];
+        await presetPage.route('**/api/ptz/presets', (route) => route.fulfill({
+          contentType: 'application/json',
+          body: JSON.stringify({ ok: true, preset: 'Overview', available: true }),
+        }));
+        await presetPage.route('**/api/ptz/preset', (route) => {
+          presetBodies.push(route.request().postDataJSON());
+          route.fulfill({ contentType: 'application/json', body: JSON.stringify({ ok: true, preset: 'Overview', transport: 'ha' }) });
+        });
+        await presetPage.goto(`${baseUrl}/?stream=720p`, { waitUntil: 'domcontentloaded' });
+        await presetPage.waitForFunction(() => !document.getElementById('pad-preset').classList.contains('feature-hidden'), null, { timeout: 5_000 });
+        assert.equal(await presetPage.locator('#pad-preset span').textContent(), 'Overview');
+        assert.deepEqual(await presetPage.locator('#pad-stop').boundingBox(), stopBoxNoPreset, 'STOP must not move when the preset button appears');
+        // Short landscape phones: the button must stay tappable (not under the top HUD bar)
+        for (const vp of [{ width: 667, height: 375 }, { width: 844, height: 340 }]) {
+          await presetPage.setViewportSize(vp);
+          const hit = await presetPage.evaluate(() => {
+            const r = document.getElementById('pad-preset').getBoundingClientRect();
+            return document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)?.closest('#pad-preset') !== null;
+          });
+          assert.equal(hit, true, `preset button covered at ${vp.width}x${vp.height}`);
+        }
+        await presetPage.setViewportSize({ width: 1280, height: 800 });
+        await presetPage.click('#pad-preset');
+        await presetPage.waitForFunction(() => /Overview/.test(document.getElementById('toast').textContent) && !document.getElementById('pad-preset').disabled, null, { timeout: 3_000 });
+        assert.deepEqual(presetBodies, [{ name: 'Overview' }]);
+        await presetPage.close();
+        console.log('  [PASS] Chrome preset button: shown when available, STOP position stable, POSTs {name:"Overview"}');
+      }
       assert.equal(uiFlags.features.go2rtc, false);
       assert.equal(uiFlags.features.frigate, false);
       assert.equal(uiFlags.btn1080Hidden, true);

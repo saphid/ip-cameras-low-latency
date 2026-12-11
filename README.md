@@ -142,6 +142,7 @@ Open **`http://127.0.0.1:8868/`** to see all cameras at once and click any tile 
 | :--- | :--- | :--- |
 | **Multi-Camera Hub** | `0` / `Esc`, `1` / `2` / `3` | Switch between **All** grid and individual cameras |
 | **Multi-Camera Hub** | `M` / `F` | Mute all audio / toggle fullscreen |
+| **Multi-Camera Hub** | `T` / 🎯 Follow, tap a person, `Esc` | Find & follow a person across cameras (auto-switches the large view) / stop |
 | **Multi-Camera Hub** | Tap 📌 / Mosaic · Grid / Eco · HD · Max | Pin hero camera / toggle layout / switch stream tier |
 | **PTZ Cameras (C660 / C210)** | Joystick / `WASD` / Arrows | Pan & tilt (or 60 fps digital micro-pan + edge-push gimbal when zoomed `> 1.0×`) |
 | **PTZ Cameras (C660 / C210)** | Double-tap / `+` / `-` / Scroll / Pinch | Aim at point / digital zoom (`1.0×` – `3.0×`) |
@@ -216,6 +217,73 @@ All integrations are **off by default** and activate only when configured in `.e
 </details>
 
 ---
+
+## Cross-Camera Person Follow
+
+Press **🎯 Follow** (or `T`) in the hub, then tap anyone in a live tile — or let it pick the most prominent person. The hub switches to a follow layout (the camera that sees the person is large, the rest form a side strip) and **automatically switches the large view** as the person walks from one camera to the next. `Esc` stops and restores your layout.
+
+It needs **no on-camera TPU/NPU** and no extra server process. Everything runs in the hub page ([`hub/follow_engine.mjs`](hub/follow_engine.mjs)):
+
+- **Detections:** the person boxes each viewer already streams from its host-side Frigate tracker (whatever detector Frigate runs: CPU/OpenVINO, Coral, GPU). The camera's own AI is never used.
+- **Continuous tracking:** a background-weighted color-histogram **mean-shift tracker** follows the person at 10 Hz on the already-decoded WebCodecs frames (256 px downscale). It bridges sparse or lagging detections, notices the moment the person walks out of frame, and refuses to lock onto a person who doesn't stand out from the background.
+- **Handoff / re-identification:** Frigate face sub-labels when available, a torso/legs color signature (Bhattacharyya similarity), entry timing, exit edge and optional camera links. Anti-flap hysteresis prevents bouncing, and a recognized *different* person is never adopted. After 30 s out of sight, only strong identity evidence re-locks.
+
+| Variable | Example | Meaning |
+| :--- | :--- | :--- |
+| `FOLLOW_CAMERAS` | `back-deck,tapo-c660` | Cameras that take part (default: all) |
+| `FOLLOW_LINKS` | `back-deck:tapo-c660` | Walk-through pairs that get a handoff bonus |
+| `CAMERA_NAMES` | `{"back-deck":"Garden"}` | Display-name overrides for tabs and tiles |
+
+### Visual PTZ follow (Tapo C210)
+
+The C210 viewer's own **🎯 Follow** (software mode, not the NPU handoff) steers the motor from the same mean-shift tracker instead of from raw Frigate boxes, which arrive at ~2 fps and often lag the live frame by a second or more:
+
+- While a follow is active, the open viewer tracks the person at ≤10 Hz on its decoded frames (seeded and corrected by Frigate boxes) and sends the box over its origin-checked control WebSocket. The server steers from it while it is fresh (≤ 700 ms) and confident, with the same deadband, cooldown and max step as before. The controller lives in `cameras/tapo-c210/visual_follow_client.mjs` (DOM-free, so the Node tests run the same code).
+- **Lagging Frigate boxes:** a Frigate box describes the frame Frigate captured `frameAgeMs` ago (from `frame_time`), not the live frame. While visual follow is enabled and the page is visible, the viewer keeps ~3 s of small (256 px) frames in memory (4 Hz with nobody in view, every frame once someone is; frames never leave the page). It seeds on the frame that matches the box's capture time, maps it across any follow moves since then by their commanded angles, re-acquires the person locally and replays the newer frames to reach the present. So a follow started on the very first, second-old Frigate box can be steered visually within about a second. Boxes captured while the camera was turning are never matched.
+- **Moving camera:** every follow move opens a motion epoch. The viewer pauses until the motor settles and shifts its box by the commanded angle. The server needs a new post-settle observation for each step, so it never re-steps the same error. Viewers heartbeat whether they are tracking. While one is, Frigate re-steps wait up to `VISUAL_FOLLOW_HOLD_MS`; while it is not, they wait only `VISUAL_FOLLOW_SETTLE_VIEW_MS` (or `VISUAL_FOLLOW_UNSEEDED_HOLD_MS` if it has a seed pending) after the settle.
+- **Fallback:** with no viewer reporting (closed, stale, low confidence), follow uses the Frigate box exactly as before. Several viewers do not fight: one leads, and another takes over only when it goes silent or disconnects.
+
+| Variable | Default | Meaning |
+| :--- | :--- | :--- |
+| `VISUAL_FOLLOW` | `1` | `0` disables visual steering (viewers never load the tracker) |
+| `VISUAL_FOLLOW_STALE_MS` | `700` | Visual box older than this is ignored |
+| `VISUAL_FOLLOW_MIN_CONF` | `0.5` | Minimum tracker confidence to steer |
+| `VISUAL_FOLLOW_HOLD_MS` | `2000` | After a move settles, how long a tracking viewer may re-lock before Frigate re-steps |
+| `VISUAL_FOLLOW_UNSEEDED_HOLD_MS` | `500` | Same, for a viewer that is not tracking but has a seed pending |
+| `VISUAL_FOLLOW_SETTLE_VIEW_MS` | `400` | Same, for a viewer that is not tracking and has nothing pending (it still sees the settled image) |
+| `VISUAL_FOLLOW_FAST_FRIGATE_MS` | `600` | If Frigate's measured lag is at most this, also wait for its first post-move box |
+| `VISUAL_FOLLOW_FRIGATE_TO_VIEW_MS` | `0` | Viewer presentation time minus Frigate `frame_time` for the same frame. Viewers report each seed's `seedOffsetMs` (journal, `visualFollow.viewer`): the residual after the current setting, within ±250 ms and only meaningful for a moving person. A steady non-zero residual means add it to this setting |
+| `VISUAL_FOLLOW_LEAD_S` | `0.35` | Velocity lead (seconds), capped; only sharpens a step that is already due |
+| `FOLLOW_ENGINE_PATH` | — | Path to `follow_engine.mjs` (default: beside `server.mjs`, then `../../hub/`) |
+
+Frigate's `frame_time` is compared with the viewer server's clock, so run both on the same host or keep them NTP-synced. Without `follow_engine.mjs` or `visual_follow_client.mjs` the server disables visual follow by itself. `/api/tracker/state` → `visualFollow` shows `source` (`visual` / `frigate` / `hold`), `visualSteps`, `frigateSteps`, `accepted`, the leader's `viewer` report (`seeded`, `seedFail`) and the measured `frigateLagMs`.
+
+### Fast person detector (Tapo C210, optional)
+
+With `FAST_DETECTOR=1` the C210 server steers software follow from its own person detector instead of waiting for Frigate (whose boxes arrive ~1 s late at 2 fps) or for an open viewer. Frigate keeps recording, face recognition and the hub's cross-camera handoff; only steering changes.
+
+- **Process:** `fast_detector/detector.py` (Python, OpenVINO, PyAV) runs as a child of the server. The server feeds it the camera's 640×360 sub-stream straight from the raw hub (port 8800, no RTSP slot) over the child's stdin and reads boxes from its stdout: no socket, no secret, frames are decoded in memory and never written anywhere. The child gets a minimal environment (no tokens).
+- **Load:** the child is *armed* (stream warm, model compiled, no inference) only while a viewer or the hub is connected and Frigate sees a person; it is *active* (detecting at up to `FAST_DETECTOR_FPS`, on the newest frame) only during a software follow, and exits `FAST_DETECTOR_DISARM_MS` after the last reason to be armed.
+- **Model:** any fixed-input YOLO person model in ONNX, e.g. the `yolo11n` 160×160 model Frigate already uses (read-only). Each frame gets a square crop around the followed person (enough pixels at range) and every third frame, or when the crop finds no one, a letterboxed full-frame pass.
+- **Steering:** fresh boxes (≤ `FAST_DETECTOR_STALE_MS` from capture) steer first, then the viewer's visual box, then Frigate, with the same deadband, cooldown, max step, settle handling and motion epochs. At follow start a ready detector replaces the immediate (lagged) Frigate step: the server waits up to `FAST_DETECTOR_FIRST_WAIT_MS` for its first box. NPU handoff never uses it.
+- **Identity:** the followed person is picked by predicted position (velocity), size and the torso/legs colour signature of `hub/follow_engine.mjs`. If two people fit about equally well, or after a gap, it does not guess: it re-acquires only on decisive colour, as the only person in view, or from a Frigate box of the followed object aligned on the detector frame with the same capture time (which also corrects a wrong lock after two disagreements). Until then the visual or Frigate path steers. Frames where only the crop was searched never re-acquire anyone and only extend a track that had a clear full-frame view (nobody else near) in the last 350 ms; the detector searches the full frame whenever the track is not confident. Known limit: with no usable colour difference, a person hidden behind a bystander who stands on their predicted spot cannot be told apart by position; Frigate's aligned boxes correct that after two disagreements (about a second).
+
+| Variable | Default | Meaning |
+| :--- | :--- | :--- |
+| `FAST_DETECTOR` | `0` | `1` enables the detector (no code rollback needed to turn it off) |
+| `FAST_DETECTOR_MODEL` | — | Path to the ONNX model (required) |
+| `FAST_DETECTOR_PYTHON` / `FAST_DETECTOR_SCRIPT` | `fast_detector/.venv/bin/python`, `fast_detector/detector.py` beside `server.mjs` | Interpreter (venv from `fast_detector/requirements.txt`) and script |
+| `FAST_DETECTOR_DEVICE` | `CPU` | OpenVINO device (`GPU` needs the service user in the render-node group) |
+| `FAST_DETECTOR_THREADS` / `FAST_DETECTOR_FPS` | `1` / `12` | Inference threads and maximum detection rate |
+| `FAST_DETECTOR_STALE_MS` | `250` | Boxes older than this (from capture) never steer |
+| `FAST_DETECTOR_FIRST_WAIT_MS` | `300` | Follow start: wait this long for the first fast box instead of stepping on Frigate's |
+| `FAST_DETECTOR_HOLD_MS` | `350` | After a move settles, wait this long for a fast box before visual/Frigate may step |
+| `FAST_DETECTOR_ONLY_MS` | `10000` | Stop fast-only steering once Frigate has not seen the target for this long |
+| `FAST_DETECTOR_DISARM_MS` | `60000` | Idle time before the child exits and the stream is released |
+
+`/api/tracker/state` → `fastDetector` shows `state` (`off` / `starting` / `ready` / `active` / `down`), `fps`, `inferMs`, `cpuPct`, latency (`latencyMs`, `latencyP50Ms`, `latencyP90Ms`: frame arrival → box at the server), `steps`, `firstBoxMs`, `firstStepMs` and the association `track` counters; `visualFollow.source` becomes `fast` while it steers. Journal lines start with `[fast-detector]`, and its moves with `[visual-follow] step src=fast`.
+
+**Reported position:** `position` in `/api/tracker/state` and `/api/status` is the last ONVIF `GetStatus` reading. It now comes with `positionAt` (epoch ms of the reading), `positionAgeMs` and `positionStale` (true while a move sent after the reading has not been re-measured). The server re-reads it with a read-only, rate-limited `GetStatus` after each follow, manual, aim and preset move settles, and when a follow ends.
 
 ## Verification & Testing
 

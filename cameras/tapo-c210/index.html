@@ -1620,6 +1620,97 @@
       };
     }
 
+    /* ===================== VISUAL FOLLOW: BROWSER MEAN-SHIFT TRACKER STEERS THE PTZ ===================== */
+    // While a software follow is active (and the server advertises visualFollow.enabled), the controller in
+    // visual_follow_client.mjs tracks the target from the decoded live frames at <=10 Hz and reports the box over the
+    // control WebSocket. Frigate boxes (~2 fps, often >1 s behind) only seed/correct it, on the buffered frame that
+    // matches their capture time. While the server has visual follow enabled and the page is visible, the modules load
+    // and a 3 s history of small (256 px) frames is kept in memory (4 Hz with nobody in view), so a follow can seed from
+    // the frame its first, lagged Frigate box describes. Frames never leave the page.
+    const VF_STEP_MS = 100;
+    const visualFollow = {
+      client: null,
+      loading: null,
+      loadFailed: false,
+      lastError: null,
+      timer: null,
+      grabCanvas: document.createElement('canvas'),
+      grabCtx: null,
+    };
+
+    /** Downscaled RGBA copy of the newest full live frame (never the zoomed/cropped display). */
+    function vfGrab(maxW = 256) {
+      let src = null;
+      let sw = 0;
+      let sh = 0;
+      if (isWebCodecsMode() && hasStoredFrame && frameStore.width > 0) {
+        src = frameStore; sw = frameStore.width; sh = frameStore.height;
+      } else if (videoEl.classList.contains('visible') && videoEl.readyState >= 2 && videoEl.videoWidth > 0) {
+        src = videoEl; sw = videoEl.videoWidth; sh = videoEl.videoHeight;
+      }
+      if (!src || !visualFollow.grabCtx) return null;
+      const w = Math.min(maxW, sw);
+      const h = Math.max(1, Math.round((w * sh) / sw));
+      const c = visualFollow.grabCanvas;
+      if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
+      try {
+        visualFollow.grabCtx.drawImage(src, 0, 0, w, h);
+        const img = visualFollow.grabCtx.getImageData(0, 0, w, h);
+        return { data: img.data, width: w, height: h };
+      } catch {
+        return null;
+      }
+    }
+
+    function vfLoad() {
+      if (visualFollow.client) return Promise.resolve(visualFollow.client);
+      if (!visualFollow.loading) {
+        visualFollow.loading = Promise.all([import('./follow_engine.mjs'), import('./visual_follow_client.mjs')])
+          .then(([engine, clientMod]) => {
+            visualFollow.grabCtx = visualFollow.grabCanvas.getContext('2d', { willReadFrequently: true });
+            visualFollow.client = new clientMod.VisualFollowClient({
+              MeanShiftTracker: engine.MeanShiftTracker,
+              frameInfo: () => (framesPresented > 0 && lastPresentedAt > 0
+                ? { seq: framesPresented, ageMs: Math.max(0, Date.now() - lastPresentedAt) }
+                : null),
+              grab: () => vfGrab(),
+              send: (msg) => {
+                if (!controlWs || controlWs.readyState !== WebSocket.OPEN) return false;
+                try { controlWs.send(JSON.stringify(msg)); return true; } catch { return false; }
+              },
+              isHidden: () => pausedByVisibility || document.hidden,
+              now: () => performance.now(),
+            });
+            visualFollowSync(trackerState);
+            return visualFollow.client;
+          })
+          .catch((err) => {
+            visualFollow.loadFailed = true; // cannot track: no heartbeats, so the server never holds Frigate steps
+            visualFollow.lastError = err?.message || 'Visual follow modules failed to load';
+            throw err;
+          });
+      }
+      return visualFollow.loading;
+    }
+
+    /** Called on every tracker state push. */
+    function visualFollowSync(state) {
+      const vf = state?.visualFollow;
+      const want = Boolean(vf?.enabled);
+      if (want && !visualFollow.client && !visualFollow.loadFailed) vfLoad().catch(() => {});
+      const client = visualFollow.client;
+      if (client) client.sync(state);
+      const run = Boolean(client?.running);
+      if (run && !visualFollow.timer) {
+        visualFollow.timer = setInterval(() => {
+          try { visualFollow.client?.step(); } catch (err) { visualFollow.lastError = err?.message || String(err); }
+        }, VF_STEP_MS);
+      } else if (!run && visualFollow.timer) {
+        clearInterval(visualFollow.timer);
+        visualFollow.timer = null;
+      }
+    }
+
     /* ===================== TRACKER STATE, PRESETS, CONTROLS & 60 FPS BOXES ===================== */
     function renderPresets(presets) {
       const list = Array.isArray(presets) ? presets : [];
@@ -1649,6 +1740,7 @@
 
     function applyTrackerState(nextState) {
       trackerState = nextState || { objects: [], audioAlerts: [], zones: [], follow: null, hwAutoTrack: null, presets: [] };
+      try { visualFollowSync(trackerState); } catch (err) { visualFollow.lastError = err?.message || String(err); }
       const objs = trackerState.objects || [];
       const follow = trackerState.follow;
       const people = objs.filter((o) => o.label === 'person');
@@ -1690,9 +1782,10 @@
         followBanner.classList.remove('hidden');
         followBanner.classList.toggle('searching', searching);
         followBanner.classList.toggle('npu', isNpu);
+        const visualLock = !isNpu && trackerState.visualFollow?.source === 'visual';
         followText.textContent = isNpu
           ? `🧠 HW Tracking ${who}`
-          : (searching ? `🔍 Searching for ${who}…` : `🎯 Following ${who}`);
+          : (searching ? `🔍 Searching for ${who}…` : `🎯 Following ${who}`) + (visualLock ? ' · 👁 visual' : '');
         padFollow.classList.add('active');
         padFollow.innerHTML = '✖<span>Stop</span>';
       } else {
@@ -3259,6 +3352,19 @@
       manualMoveSupported: Boolean(trackerState.manualMoveSupported),
       streamError: lastStreamError,
       npuHandoffEnabled,
+      visualFollow: {
+        active: false,
+        ready: false,
+        sent: 0,
+        heartbeats: 0,
+        seedAttempts: 0,
+        seedOk: 0,
+        ...(visualFollow.client ? visualFollow.client.debugState() : {}),
+        loaded: Boolean(visualFollow.client),
+        loadFailed: visualFollow.loadFailed,
+        lastError: visualFollow.lastError,
+        server: trackerState.visualFollow || null,
+      },
       canvasVisible: displayCanvas.classList.contains('visible'),
       videoVisible: videoEl.classList.contains('visible'),
       modeText: modeLabel.textContent,

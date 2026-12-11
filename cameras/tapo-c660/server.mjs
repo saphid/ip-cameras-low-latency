@@ -635,6 +635,82 @@ export function createMotorControl() {
 
 const serverMotorControl = createMotorControl();
 
+const PRESET_LIST_CACHE_MS = 60_000;
+const PRESET_LIST_ERROR_CACHE_MS = 10_000;
+
+/**
+ * One-tap "go to saved preset" through Home Assistant's move-to-preset select.
+ * `list()` says whether the configured preset exists (cached so page loads do not hit HA each time);
+ * `move()` takes motor ownership like /api/ptz/move: bumps the generation, stops software follow,
+ * then lets HA check the name against the select's options before calling select_option.
+ */
+export function createPresetControl({
+  ha,
+  tracker: trackerInst,
+  motorControl,
+  presetName,
+  cacheMs = PRESET_LIST_CACHE_MS,
+  errorCacheMs = PRESET_LIST_ERROR_CACHE_MS,
+  now = Date.now,
+}) {
+  let cache = null; // { at, presets } or { at, error }
+  let inflight = null;
+
+  async function refresh() {
+    try {
+      cache = { at: now(), presets: await ha.readPresetNames() };
+    } catch (err) {
+      cache = { at: now(), error: err.message };
+    }
+  }
+
+  async function list() {
+    if (!ha) return { ok: true, preset: presetName, available: false };
+    const ttl = cache?.error ? errorCacheMs : cacheMs;
+    if (!cache || now() - cache.at > ttl) {
+      inflight ??= refresh().finally(() => { inflight = null; });
+      await inflight;
+    }
+    if (cache.error) return { ok: false, preset: presetName, available: false, error: cache.error };
+    return { ok: true, preset: presetName, available: cache.presets.includes(presetName) };
+  }
+
+  async function move(rawName, { isCancelled = () => false } = {}) {
+    const name = typeof rawName === 'string' ? rawName.trim() : '';
+    if (!name || name.length > 64) return { status: 400, body: { ok: false, error: 'name must be 1-64 characters' } };
+    if (!ha) return { status: 503, body: { ok: false, error: 'Home Assistant not configured' } };
+    const gen = ++motorControl.gen;
+    const cancelled = () => isCancelled() || gen !== motorControl.gen;
+    if (trackerInst.follow) await trackerInst.stopFollow({ restoreHw: false });
+    if (cancelled()) {
+      return { status: 409, body: { ok: false, cancelled: true, error: 'Superseded by stop or disconnect' } };
+    }
+    let result;
+    try {
+      result = await ha.moveToPreset(name, { isCancelled: cancelled });
+    } catch (err) {
+      cache = { at: now(), error: err.message };
+      return { status: 502, body: { ok: false, error: err.message } };
+    }
+    if (Array.isArray(result?.presets)) cache = { at: now(), presets: result.presets };
+    const status = result?.ok ? 200
+      : result?.cancelled ? 409
+        : result?.unknownPreset ? 404
+          : result?.outcomeUnknown ? 504 : 502;
+    const { presets: _omit, unknownPreset: _u, ...body } = result || { ok: false, error: 'No result' };
+    return { status, body };
+  }
+
+  return { list, move };
+}
+
+const presetControl = createPresetControl({
+  ha: haPtz,
+  tracker,
+  motorControl: serverMotorControl,
+  presetName: cfg.ptzPresetName,
+});
+
 function getFeatures() {
   return {
     go2rtc: GO2RTC_ENABLED,
@@ -925,6 +1001,32 @@ const server = http.createServer(async (req, res) => {
     } catch (err) {
       const code = err.message === 'Invalid JSON' ? 400 : err.message === 'Body too large' ? 413 : 500;
       sendJson(res, code, { ok: false, stopUnconfirmed: true, error: err.message });
+    }
+    return;
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/ptz/presets') {
+    sendJson(res, 200, await presetControl.list());
+    return;
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/ptz/preset') {
+    if (!guardMutationRequest(req, res)) return;
+    let clientGone = false;
+    req.on('aborted', () => { clientGone = true; });
+    res.on('close', () => { if (!res.writableFinished) clientGone = true; });
+    try {
+      const body = await readJsonBody(req);
+      const { status, body: out } = await presetControl.move(body?.name, {
+        isCancelled: () => clientGone || res.destroyed,
+      });
+      tracker.broadcast();
+      if (!clientGone && !res.destroyed && !res.headersSent) sendJson(res, status, out);
+    } catch (err) {
+      if (!clientGone && !res.destroyed && !res.headersSent) {
+        const code = err.message === 'Invalid JSON' ? 400 : err.message === 'Body too large' ? 413 : 502;
+        sendJson(res, code, { ok: false, error: err.message });
+      }
     }
     return;
   }

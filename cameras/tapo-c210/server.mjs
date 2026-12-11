@@ -29,6 +29,7 @@ import { HomeAssistantPTZ, FrigatePersonTracker } from './ptz_tracker.mjs';
 import { RawTapoStreamHub, loadBackDeckPort8800CredsAsync } from './raw_stream_hub.mjs';
 import { DirectOnvifPTZ } from './direct_onvif_ptz.mjs';
 import { upgradeWebSocket } from './raw_ws.mjs';
+import { FastDetectorClient, fastDetectorConfigFromEnv, fastDetectorUnavailableReason } from './fast_detector.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = process.env.PORT !== undefined ? parseInt(process.env.PORT, 10) : 8867;
@@ -783,6 +784,31 @@ export async function acquireStream(streamName, pubMap = publishers) {
 
 const indexHtmlPath = path.join(__dirname, 'index.html');
 
+/**
+ * Browser visual tracker module (MeanShiftTracker). Served same-origin so the viewer can import it lazily.
+ * Lookup: FOLLOW_ENGINE_PATH, then a copy beside this server (deployed layout), then the repo hub copy.
+ */
+export function resolveFollowEnginePath(env = process.env, baseDir = __dirname) {
+  const candidates = [
+    (env.FOLLOW_ENGINE_PATH || '').trim(),
+    path.join(baseDir, 'follow_engine.mjs'),
+    path.join(baseDir, '..', '..', 'hub', 'follow_engine.mjs'),
+  ].filter(Boolean);
+  for (const p of candidates) {
+    try {
+      if (fs.statSync(p).isFile()) return p;
+    } catch {}
+  }
+  return null;
+}
+const followEnginePath = resolveFollowEnginePath();
+// Viewer-side visual follow controller (DOM-free; the page imports it next to follow_engine.mjs)
+const visualClientPath = path.join(__dirname, 'visual_follow_client.mjs');
+const visualClientAvailable = (() => {
+  try { return fs.statSync(visualClientPath).isFile(); } catch { return false; }
+})();
+let controlChannelSeq = 0;
+
 const rawHub = new RawTapoStreamHub({
   configPath: FRIGATE_CONFIG_PATH,
   host: CAMERA_HOST,
@@ -798,7 +824,17 @@ const ptz = new DirectOnvifPTZ({
   configPath: FRIGATE_CONFIG_PATH,
   fallbackPtz: haPtz,
 });
-const tracker = new FrigatePersonTracker(ptz);
+// Fast person detector child (FAST_DETECTOR=1): steers software follow from ~12 fps boxes ~50 ms after each frame.
+const fastCfg = fastDetectorConfigFromEnv(process.env, __dirname);
+const fastWhyNot = fastDetectorUnavailableReason(fastCfg);
+if (fastCfg.enabled && fastWhyNot) console.log(`[fast-detector] disabled: ${fastWhyNot}`);
+const fastDetector = fastWhyNot ? null : new FastDetectorClient({ rawHub, ...fastCfg });
+// Without the tracker modules the viewer cannot report boxes; disable visual follow so Frigate steps are never held.
+const tracker = new FrigatePersonTracker(ptz, {
+  ...(followEnginePath && visualClientAvailable ? {} : { visualFollow: { enabled: false } }),
+  fastDetector,
+  fastFollow: { enabled: Boolean(fastDetector) },
+});
 
 export function createMotorControl() {
   return {
@@ -830,7 +866,7 @@ function getRedactedPtzStatus() {
     stopSupported: Boolean(ptz.stopSupported),
     manualMoveSupported: Boolean(ptz._manualMoveSupported),
     continuousAvailable: Boolean(ptz.continuousAvailable),
-    position: ptz._lastPosition || null,
+    ...ptz.positionTelemetry(),
     presets: Array.isArray(ptz._presets) ? ptz._presets : [],
   };
 }
@@ -914,6 +950,20 @@ const server = http.createServer(async (req, res) => {
     } catch {
       res.writeHead(500);
       res.end('Viewer HTML missing');
+    }
+    return;
+  }
+
+  if (req.method === 'GET' && (url.pathname === '/follow_engine.mjs' || url.pathname === '/visual_follow_client.mjs')) {
+    try {
+      const modPath = url.pathname === '/follow_engine.mjs' ? followEnginePath : (visualClientAvailable ? visualClientPath : null);
+      if (!modPath) throw new Error('missing');
+      const js = fs.readFileSync(modPath);
+      res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'no-cache' });
+      res.end(js);
+    } catch {
+      res.writeHead(404, { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' });
+      res.end('Follow engine unavailable');
     }
     return;
   }
@@ -1606,6 +1656,8 @@ export function attachControlChannel(
 ) {
   const { ws } = client;
   const mc = motorControl;
+  // Identity for visual-follow leadership (one reporting viewer at a time)
+  const channelId = ++controlChannelSeq;
 
   let closed = false;
   let detached = false;
@@ -1628,6 +1680,7 @@ export function attachControlChannel(
       mc.stopPending = true;
       confirmManualStop(mc, ptzInst, 'disconnect', { retryDelayMs: stopRetryDelayMs }).catch(() => {});
     }
+    trackerInst.releaseVisualSource?.(channelId);
     removeTrackerListener();
   };
 
@@ -1726,6 +1779,9 @@ export function attachControlChannel(
     try {
       if (msg.type === 'ping') {
         sendWsJson(client, { type: 'pong', t: msg.t ?? null, serverMs: Date.now() });
+      } else if (msg.type === 'visual_box') {
+        // High-rate (~10 Hz) fire-and-forget visual target report; no ack. Origin was checked at WS upgrade.
+        if (!closed) trackerInst.ingestVisualBox?.(channelId, msg);
       } else if (msg.type === 'aim') {
         const x = Number(msg.x);
         const y = Number(msg.y);

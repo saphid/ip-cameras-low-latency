@@ -471,10 +471,14 @@ async function runDoorbellStateTests() {
   const slowClient = new HomeAssistantClient({ haUrl: `http://127.0.0.1:${slowHa.port}` });
   const slowHub = new FrontDoorStateHub({ haClient: slowClient, frigateDisabled: true });
   try {
+    const tokenStarted = slowHa.waitForTokenStart();
     const unsub = slowHub.addWsListener(() => {});
-    await sleep(80); // login_flow steps done; /auth/token is in-flight!
+    await tokenStarted; // login_flow steps done; /auth/token is in-flight (event, not timing: no flake under load)
     unsub(); // R1: immediately calls deactivate() while /auth/token is still in-flight!
-    await sleep(400); // wait for delayed /auth/token to arrive and get revoked
+    // Wait for the delayed /auth/token to arrive and its revoke to land, with a generous deadline.
+    const revokeDeadline = Date.now() + 5000;
+    while (slowHa.stats().revokedCount < 1 && Date.now() < revokeDeadline) await sleep(10);
+    await sleep(50); // a stray post-deactivate state read would land here
     assert.equal(slowHub.active, false);
     assert.equal(slowClient.refreshToken, null, 'R2: late refresh token must NOT be retained');
     assert.equal(slowHa.stats().tokenIssued, 1);

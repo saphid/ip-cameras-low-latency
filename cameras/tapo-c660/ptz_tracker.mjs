@@ -98,6 +98,45 @@ export class HomeAssistantPTZ {
     return `number.${this.entityPrefix}_movement_angle`;
   }
 
+  get presetSelectEntity() {
+    return `select.${this.entityPrefix}_move_to_preset`;
+  }
+
+  /** Preset names saved on the camera, as listed by HA's move-to-preset select. */
+  async readPresetNames() {
+    const st = await this.haRequest(`/api/states/${this.presetSelectEntity}`);
+    // HA keeps `options` on an unavailable entity but select_option then silently does nothing
+    if (st?.state === 'unavailable') throw new Error('Preset control unavailable in Home Assistant');
+    const opts = st?.attributes?.options;
+    return Array.isArray(opts) ? opts.filter((o) => typeof o === 'string') : [];
+  }
+
+  /** Move to a saved preset. Refuses names HA does not list. */
+  async moveToPreset(name, { isCancelled = null } = {}) {
+    return this._enqueue(async () => {
+      const presets = await this.readPresetNames();
+      if (!presets.includes(name)) {
+        return { ok: false, unknownPreset: true, error: `Unknown preset "${name}"`, presets };
+      }
+      if (typeof isCancelled === 'function' && isCancelled()) {
+        return { ok: false, cancelled: true, error: 'Superseded by stop or disconnect' };
+      }
+      try {
+        await this.haRequest('/api/services/select/select_option', {
+          entity_id: this.presetSelectEntity,
+          option: name,
+        });
+      } catch (err) {
+        // HA keeps running a service call we stopped waiting for, so the camera may still get there
+        if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+          return { ok: false, outcomeUnknown: true, error: 'Home Assistant timed out', presets };
+        }
+        throw err;
+      }
+      return { ok: true, preset: name, presets, transport: 'ha' };
+    });
+  }
+
   _moveButtonEntity(dir) {
     return `button.${this.entityPrefix}_move_${dir}`;
   }

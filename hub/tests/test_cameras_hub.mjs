@@ -407,7 +407,23 @@ function makeServerWsFrame(opcode, payloadBuf) {
   }
 
   const activeSockets = new Set();
+  const presetPosts = [];
   const mockUpstream = http.createServer((req, res) => {
+    if (req.method === 'GET' && req.url === '/api/ptz/presets') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, preset: 'Overview', available: true }));
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/api/ptz/preset') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        presetPosts.push({ origin: req.headers.origin, body: Buffer.concat(chunks).toString('utf8') });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, preset: 'Overview' }));
+      });
+      return;
+    }
     if (req.url === '/') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end('<html><body><canvas width="320" height="180"></canvas></body></html>');
@@ -565,6 +581,38 @@ function makeServerWsFrame(opcode, payloadBuf) {
       );
     }, null, { timeout: 6000 });
     assert.equal(activeSockets.size, 3, 'R6: exactly 3 upstream sockets open in All view');
+
+    // One-tap preset: only the C660 tile shows it (once the viewer reports the preset), and it POSTs through the proxy
+    await page.waitForFunction(() => {
+      const b = document.querySelector('.cam-tile[data-cam="tapo-c660"] .btn-preset');
+      return b && !b.classList.contains('hidden');
+    }, null, { timeout: 3000 });
+    const presetVis = await page.evaluate(() => Object.fromEntries(
+      ['front-door', 'back-deck'].map((id) => [
+        id, !document.querySelector(`.cam-tile[data-cam="${id}"] .btn-preset`).classList.contains('hidden'),
+      ])
+    ));
+    assert.deepEqual(presetVis, { 'front-door': false, 'back-deck': false }, 'preset button only on cameras with presets');
+    const actionBoxes = () => page.evaluate(() => {
+      const tile = document.querySelector('.cam-tile[data-cam="tapo-c660"]');
+      return ['.btn-audio', '.btn-pin', '.btn-snap', '.btn-solo'].map((sel) => {
+        const r = tile.querySelector(sel).getBoundingClientRect();
+        return [sel, Math.round(r.left), Math.round(r.top)];
+      });
+    });
+    const boxesShown = await actionBoxes();
+    await page.evaluate(() => document.querySelector('.cam-tile[data-cam="tapo-c660"] .btn-preset').classList.add('hidden'));
+    const boxesHidden = await actionBoxes();
+    await page.evaluate(() => document.querySelector('.cam-tile[data-cam="tapo-c660"] .btn-preset').classList.remove('hidden'));
+    assert.deepEqual(boxesShown, boxesHidden, 'revealing the preset button must not move the other tile buttons');
+    const viewBefore = await page.evaluate(() => window.__camerasHub.getState().view);
+    await page.click('.cam-tile[data-cam="tapo-c660"] .btn-preset');
+    await page.waitForFunction(() => /at Overview/.test(document.getElementById('follow-toast').textContent), null, { timeout: 3000 });
+    assert.equal(presetPosts.length, 1);
+    assert.deepEqual(JSON.parse(presetPosts[0].body), { name: 'Overview' });
+    assert.equal(presetPosts[0].origin, `http://127.0.0.1:${upPort}`, 'hub proxy rewrites Origin for the viewer guard');
+    assert.equal(await page.evaluate(() => window.__camerasHub.getState().view), viewBefore, 'preset tap must not open solo view');
+    console.log('PASS hub C660 tile preset button proxies POST /api/ptz/preset {name:"Overview"}');
 
     // R4 (Round 2): Exercise BOTH R3 recovery paths — fatal VideoDecoder error + backpressure delta drop!
     const recoveryCheck = await page.evaluate(async () => {

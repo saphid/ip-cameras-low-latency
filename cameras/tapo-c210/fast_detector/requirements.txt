@@ -1,0 +1,9 @@
+# Fast person detector (cameras/tapo-c210/fast_detector/detector.py). Install into its own venv, never system-wide:
+#   uv venv --python 3.12 cameras/tapo-c210/fast_detector/.venv
+#   uv pip install --python cameras/tapo-c210/fast_detector/.venv/bin/python -r cameras/tapo-c210/fast_detector/requirements.txt
+openvino==2026.5.0
+av==19.0.2
+numpy==2.5.5
+opencv-python-headless==5.1.0.95
+# tests only
+pytest==9.2.0

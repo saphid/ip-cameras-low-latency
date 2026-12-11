@@ -103,6 +103,42 @@ function loadCamerasFromEnv() {
 
 export const DEFAULT_CAMERAS = Object.freeze(loadCamerasFromEnv());
 
+/**
+ * Cross-camera person follow configuration.
+ *  FOLLOW_CAMERAS = comma list of camera ids that take part (default: every camera)
+ *  FOLLOW_LINKS   = comma list of walk-through pairs, e.g. `back-deck:tapo-c660`
+ *  CAMERA_NAMES   = JSON object of display-name overrides, e.g. {"back-deck":"Garden"}
+ */
+export function parseFollowConfig({
+  followCameras = process.env.FOLLOW_CAMERAS,
+  followLinks = process.env.FOLLOW_LINKS,
+} = {}) {
+  const ids = String(followCameras || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => /^[a-z0-9][a-z0-9_-]{0,63}$/i.test(s));
+  const links = [];
+  for (const pair of String(followLinks || '').split(',')) {
+    const [a, b] = pair.split(':').map((s) => (s || '').trim());
+    if (a && b && a !== b && /^[a-z0-9_-]+$/i.test(a) && /^[a-z0-9_-]+$/i.test(b)) links.push([a, b]);
+  }
+  return { cameras: ids.length > 0 ? ids : null, links };
+}
+
+export function parseCameraNames(raw = process.env.CAMERA_NAMES) {
+  const out = {};
+  if (!raw || !String(raw).trim()) return out;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      for (const [k, v] of Object.entries(parsed)) {
+        if (typeof v === 'string' && v.trim() && v.length <= 64) out[k] = v.trim();
+      }
+    }
+  } catch {}
+  return out;
+}
+
 const HOP_BY_HOP_HEADERS = new Set([
   'connection',
   'keep-alive',
@@ -356,6 +392,9 @@ export function createHubServer({
   port = PORT,
   indexHtmlPath = path.join(__dirname, 'index.html'),
   frameAncestors = parseFrameAncestors(),
+  followEnginePath = path.join(__dirname, 'follow_engine.mjs'),
+  follow = parseFollowConfig(),
+  cameraNames = parseCameraNames(),
 } = {}) {
   if (frameAncestors.rejected.length) {
     console.warn(`[cameras-hub] FRAME_ANCESTORS ignored invalid entries: ${frameAncestors.rejected.join(' ')}`);
@@ -363,8 +402,13 @@ export function createHubServer({
   const cameraFrameCsp = frameAncestorsCsp(frameAncestors.accepted);
   const cameraList = cameras.map((c) => ({
     ...c,
+    name: cameraNames[c.id] || c.name,
     allowedWsPaths: c.allowedWsPaths instanceof Set ? c.allowedWsPaths : new Set(c.allowedWsPaths || []),
   }));
+  const knownFollowIds = (follow?.cameras || []).filter((id) => cameraList.some((c) => c.id === id));
+  // Unset, or only unknown/misspelled ids -> every camera can be followed (matches the client's fallback)
+  const followIds = new Set(knownFollowIds.length ? knownFollowIds : cameraList.filter((c) => c.follow !== false).map((c) => c.id));
+  const followLinks = (follow?.links || []).filter(([a, b]) => followIds.has(a) && followIds.has(b));
   const cameraMap = new Map(cameraList.map((c) => [c.id, c]));
 
   const originPolicy = createOriginPolicy({
@@ -408,6 +452,7 @@ export function createHubServer({
       embedUrl: `./cam/${c.id}/`,
       snapshotUrl: `./cam/${c.id}/snapshot.jpg`,
       standaloneUrl: c.standaloneUrl,
+      follow: followIds.has(c.id),
     }));
   }
 
@@ -455,9 +500,29 @@ export function createHubServer({
       return;
     }
 
+    if (req.method === 'GET' && url.pathname === '/follow_engine.mjs') {
+      try {
+        const js = await fs.promises.readFile(followEnginePath);
+        res.writeHead(200, {
+          'Content-Type': 'text/javascript; charset=utf-8',
+          'Cache-Control': 'no-cache',
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Length': js.length,
+        });
+        res.end(js);
+      } catch {
+        sendJson(res, 500, { ok: false, error: 'Failed to load follow engine' });
+      }
+      return;
+    }
+
     // 2. Camera catalog & aggregated status
     if (req.method === 'GET' && url.pathname === '/api/cameras') {
-      sendJson(res, 200, { ok: true, cameras: publicCameraCatalog() });
+      sendJson(res, 200, {
+        ok: true,
+        cameras: publicCameraCatalog(),
+        follow: { cameras: [...followIds], links: followLinks },
+      });
       return;
     }
 
