@@ -33,6 +33,8 @@ import {
   RECONNECT_MAX_MS,
   RECONNECT_MIN_MS,
   TapoPublisher,
+  attachControlChannel,
+  createMotorControl,
   getHaStreamEnabled,
   setHaStreamEnabled,
 } from '../server.mjs';
@@ -303,6 +305,11 @@ await test('reconnect back-off grows x1.6 from 1.5 s to a 15 s cap, resets on co
   assert.deepEqual(delays, [1500, 2400, 3840, 6144, 9830, 15000, 15000, 15000]);
   assert.equal(RECONNECT_MIN_MS, 1500);
   assert.equal(RECONNECT_MAX_MS, 15000);
+  pub._onConnected(60_000);
+  assert.equal(pub.reconnectDelayMs, RECONNECT_MIN_MS, 'a successful connect resets the back-off');
+  assert.ok(pub.readyTimer, 'readiness re-check scheduled after connect');
+  pub._cleanupPipeline();
+  assert.equal(pub.readyTimer, null, 'cleanup cancels the readiness re-check');
   pub.refCount = 0;
   pub._scheduleReconnect();
   assert.equal(pub.reconnectTimer, null, 'no reconnect once nobody holds the stream');
@@ -513,6 +520,79 @@ await test('ON: framing header, camera name, MQTT bridge via HA_MQTT_PASS_CMD, t
   // SIGTERM shutdown revoked the trusted_networks session it minted
   assert.ok(ha.stats.tokens >= 1);
   assert.ok(ha.stats.revoked.includes('ref-1'), `revoked: ${JSON.stringify(ha.stats.revoked)}`);
+});
+
+await test('HA_MQTT_* from the .env file (ENV_FILE) start the bridge too, like every other setting', async () => {
+  const broker = await startMockBroker();
+  const envFile = path.join(os.tmpdir(), `c660-optin-mqtt-${process.pid}.env`);
+  fs.writeFileSync(envFile, `HA_MQTT=1\nHA_MQTT_HOST=127.0.0.1\nHA_MQTT_PORT=${broker.port}\nHA_MQTT_USER=envfile-user\nHA_MQTT_PASS=envfile-pass\n`, { mode: 0o600 });
+  const srv = await startServer({}, envFile);
+  try {
+    await waitFor(async () => (await (await fetch(`${srv.base}/api/status`)).json()).haBridge?.connected === true, 5000, 'bridge connected from .env');
+    assert.equal(broker.connects[0].username, 'envfile-user');
+    assert.equal(broker.connects[0].password, 'envfile-pass');
+    assert.equal(srv.logs().includes('envfile-pass'), false);
+  } finally {
+    await srv.stop();
+    await broker.close();
+    fs.rmSync(envFile, { force: true });
+  }
+});
+
+await test('WS PTZ step, stop and HW auto-track publish HA state at once (not only on the 2.5 s sync)', async () => {
+  let msgHandler = null;
+  const sent = [];
+  const fakeWs = {
+    isOpen: true,
+    closed: false,
+    bufferedBytes: 0,
+    onMessage(fn) { msgHandler = fn; },
+    onClose() { return () => {}; },
+    sendText(txt) { sent.push(JSON.parse(txt)); return true; },
+    close() { this.isOpen = false; this.closed = true; },
+  };
+  const client = { ws: fakeWs, awaitingKey: false, backpressured: false, backpressuredSince: 0, oversizedDrainPending: false };
+  const fakePtz = {
+    stopSupported: true,
+    _capabilities: {},
+    async move() { return { ok: true, moved: ['right:5'], rttMs: 1 }; },
+    async stopMove() { return { ok: true }; },
+    async setHwAutoTrack() { return { ok: true }; },
+  };
+  const fakeTracker = {
+    follow: null,
+    addWsListener: () => () => {},
+    broadcast() {},
+    async stopFollow() {},
+    async setExplicitHwAutoTrack(on) { return { ok: true, hwAutoTrack: on }; },
+  };
+  let publishes = 0;
+  const detach = attachControlChannel(client, {
+    ptz: fakePtz,
+    tracker: fakeTracker,
+    motorControl: createMotorControl(),
+    stopRetryDelayMs: 10,
+    haBridge: { publishState() { publishes++; } },
+  });
+  try {
+    await msgHandler(Buffer.from([0x10, 5, 0, 0, 0, 1]), true);
+    await waitFor(() => sent.some((m) => m.type === 'ptz_ack' && m.seq === 1), 2000, 'step ack');
+    assert.equal(publishes, 1, 'binary PTZ step publishes');
+    await msgHandler(JSON.stringify({ type: 'stop_move', reqId: 2 }), false);
+    await waitFor(() => sent.some((m) => m.cmd === 'stop_move'), 2000, 'stop ack');
+    assert.equal(publishes, 2, 'stop_move publishes');
+    await msgHandler(JSON.stringify({ type: 'hw_autotrack', enabled: false, reqId: 3 }), false);
+    await waitFor(() => sent.some((m) => m.cmd === 'hw_autotrack'), 2000, 'hw ack');
+    assert.equal(publishes, 3, 'hw_autotrack publishes');
+  } finally {
+    detach?.();
+  }
+  // No bridge configured: the same commands work and publish nothing
+  let handler2 = null;
+  const ws2 = { ...fakeWs, onMessage(fn) { handler2 = fn; } };
+  const detach2 = attachControlChannel({ ...client, ws: ws2 }, { ptz: fakePtz, tracker: fakeTracker, motorControl: createMotorControl(), haBridge: null });
+  await handler2(JSON.stringify({ type: 'stop_move', reqId: 4 }), false);
+  detach2?.();
 });
 
 await test('ON with go2rtc: HA_STREAM_HOLD=1 reports the hold enabled', async () => {

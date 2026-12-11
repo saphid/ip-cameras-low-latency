@@ -269,7 +269,7 @@ export function loadConfig(env = process.env, { envFile = null, repoRoot = REPO_
   const ptzDaemonArgs = parseDaemonArgs(merged.PTZ_DAEMON_ARGS || '');
   const actuationTz = (merged.ACTUATION_TZ || merged.TZ || 'UTC').trim() || 'UTC';
 
-  return {
+  const out = {
     tapoHost,
     tapoStreamPort: resolvedStreamPort,
     tapoControlPort,
@@ -304,4 +304,8 @@ export function loadConfig(env = process.env, { envFile = null, repoRoot = REPO_
     ptzDaemonArgs,
     actuationTz,
   };
+  // The merged settings (process.env over the .env file) for modules with their own parsers (HA_MQTT_*).
+  // Non-enumerable so the config object never serialises secrets by accident.
+  Object.defineProperty(out, 'env', { value: Object.freeze({ ...merged }), enumerable: false });
+  return out;
 }

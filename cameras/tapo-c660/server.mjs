@@ -307,6 +307,17 @@ export class TapoPublisher {
     return active;
   }
 
+  /** Camera stream connected: reset the reconnect back-off and re-check go2rtc readiness shortly after. */
+  _onConnected(readyDelayMs = 500) {
+    this.reconnectDelayMs = RECONNECT_MIN_MS;
+    if (this.readyTimer) clearTimeout(this.readyTimer);
+    this.readyTimer = setTimeout(() => {
+      this.readyTimer = null;
+      this.refreshProducerReady().then(() => haBridge?.publishState()).catch(() => {});
+    }, readyDelayMs);
+    this.readyTimer.unref?.();
+  }
+
   /** Re-check go2rtc for an active producer (false while stopped or between reconnects). */
   async refreshProducerReady() {
     if (!this.running || this.stopping || !this.ff) {
@@ -502,14 +513,8 @@ export class TapoPublisher {
           buf = buf.subarray(idx + 4);
           headerParsed = true;
           this.lastError = null;
-          this.reconnectDelayMs = RECONNECT_MIN_MS;
           console.log(`[${this.streamName}] connected to Tapo C660 (${this.resolution}/${this.videoCodec})`);
-          if (this.readyTimer) clearTimeout(this.readyTimer);
-          this.readyTimer = setTimeout(() => {
-            this.readyTimer = null;
-            this.refreshProducerReady().then(() => haBridge?.publishState()).catch(() => {});
-          }, 500);
-          this.readyTimer.unref?.();
+          this._onConnected();
         }
 
         while (true) {
@@ -1086,6 +1091,7 @@ const server = http.createServer(async (req, res) => {
         isCancelled: () => clientGone || res.destroyed || moveGen !== serverMotorControl.gen,
       });
       tracker.broadcast();
+      haBridge?.publishState();
       if (!clientGone && !res.destroyed && !res.headersSent) {
         sendJson(res, result?.cancelled ? 409 : 200, result);
       }
@@ -1105,6 +1111,7 @@ const server = http.createServer(async (req, res) => {
       serverMotorControl.gen++;
       clearMotorDeadmanTimer(serverMotorControl);
       const result = await confirmManualStop(serverMotorControl, ptz, 'http-stop');
+      haBridge?.publishState();
       sendJson(res, 200, { ...result, ok: result?.ok === true });
     } catch (err) {
       const code = err.message === 'Invalid JSON' ? 400 : err.message === 'Body too large' ? 413 : 500;
@@ -1526,6 +1533,7 @@ export function attachControlChannel(
     motorControl = serverMotorControl,
     deadmanMs = MANUAL_MOVE_DEADMAN_MS,
     stopRetryDelayMs = MANUAL_STOP_RETRY_DELAY_MS,
+    haBridge: bridgeInst = haBridge,
   } = {}
 ) {
   const { ws } = client;
@@ -1639,6 +1647,7 @@ export function attachControlChannel(
           });
         }
         trackerInst.broadcast?.();
+        bridgeInst?.publishState();
       } catch (err) {
         if (!closed && client.ws.isOpen) {
           sendWsJson(client, {
@@ -1704,7 +1713,7 @@ export function attachControlChannel(
           result = await ptzInst.setHwAutoTrack(!!msg.enabled);
           trackerInst.broadcast?.(true);
         }
-        haBridge?.publishState();
+        bridgeInst?.publishState();
         sendWsJson(client, { ...result, type: 'cmd_ack', cmd: 'hw_autotrack', reqId, ok: result?.ok !== false });
       } else if (msg.type === 'manual_move') {
         if (!isPtzStopSupported(ptzInst)) {
@@ -1827,6 +1836,7 @@ export function attachControlChannel(
         mc.gen++;
         clearMotorDeadmanTimer(mc);
         const result = await confirmManualStop(mc, ptzInst, 'stop_move', { retryDelayMs: stopRetryDelayMs });
+        bridgeInst?.publishState();
         if (!closed && client.ws.isOpen) {
           sendWsJson(client, { ...result, type: 'cmd_ack', cmd: 'stop_move', reqId, ok: result?.ok === true });
         }
@@ -2123,7 +2133,7 @@ if (isDirectRun) {
   }
   let mqttEnv = null;
   try {
-    mqttEnv = loadMqttBridgeEnv(process.env);
+    mqttEnv = loadMqttBridgeEnv(cfg.env); // process.env over the optional .env file, like every other setting
   } catch (err) {
     console.warn(`[ha-mqtt] bridge disabled: ${err.message}`);
   }
