@@ -785,6 +785,25 @@ export async function acquireStream(streamName, pubMap = publishers) {
 const indexHtmlPath = path.join(__dirname, 'index.html');
 
 /**
+ * CAMERA_NAME: display name shown on the viewer page instead of "Back Deck". Letters, digits, spaces and
+ * . _ - ( ) only (safe in HTML text and JS string literals); anything else is ignored with a warning.
+ */
+export const DEFAULT_CAMERA_NAME = 'Back Deck';
+export function parseCameraName(raw) {
+  const name = String(raw || '').trim();
+  if (!name) return null;
+  return /^[\p{L}\p{N} ._()-]{1,40}$/u.test(name) ? name : null;
+}
+export function applyCameraName(html, name, defaultName = DEFAULT_CAMERA_NAME) {
+  const text = Buffer.isBuffer(html) ? html.toString('utf8') : String(html);
+  return name ? text.split(defaultName).join(name) : text;
+}
+const CAMERA_NAME = parseCameraName(process.env.CAMERA_NAME);
+if ((process.env.CAMERA_NAME || '').trim() && !CAMERA_NAME) {
+  console.warn('[viewer] CAMERA_NAME ignored (letters, digits, spaces and . _ - ( ) only, up to 40 characters)');
+}
+
+/**
  * Browser visual tracker module (MeanShiftTracker). Served same-origin so the viewer can import it lazily.
  * Lookup: FOLLOW_ENGINE_PATH, then a copy beside this server (deployed layout), then the repo hub copy.
  */
@@ -944,7 +963,7 @@ const server = http.createServer(async (req, res) => {
 
   if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html')) {
     try {
-      const html = fs.readFileSync(indexHtmlPath);
+      const html = applyCameraName(fs.readFileSync(indexHtmlPath), CAMERA_NAME);
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
       res.end(html);
     } catch {

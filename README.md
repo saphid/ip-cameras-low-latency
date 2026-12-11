@@ -195,6 +195,36 @@ addEventListener('message', (e) => {
 - It posts `viewer:state` to the parent (target `'*'`; the message holds no secrets) on load, on every change and when the stream goes live or drops: `live` means frames are arriving, `hasAudio` that the stream carries audio.
 - If the browser's autoplay rules refuse an unmute (no user gesture yet; in Chrome, `allow="autoplay"` on the iframe lets a gesture on the parent page count), the viewer stays muted and reports `muted: true, audioBlocked: true`. The next `muted: false` or a tap on the tile retries.
 
+### Home Assistant Integration (Tapo C660, opt-in)
+
+Everything below is off unless you set it, so a plain C660 viewer behaves exactly as before.
+
+| Variable | Default | Meaning |
+| :--- | :--- | :--- |
+| `HA_URL` + `HA_TOKEN` | — | HA PTZ fallback, HW auto-track switches and the preset button through a long-lived token |
+| `HA_USER_LABEL` | — | Instead of `HA_TOKEN`: HA's `trusted_networks` login as the user with this display name (short-lived session, revoked after 15 min idle and on shutdown) |
+| `HA_MQTT` | `0` | `1` starts the MQTT discovery bridge (`cameras/tapo-c660/ha_mqtt_bridge.mjs`): PTZ buttons, step angle, follow / NPU / stop-follow buttons, verified HW auto-track switch, HA live-stream switch, PTZ transport/latency, tracker mode and people-count sensors, and JSON command topics (`<prefix>/cmd/move`, `aim`, `follow`). Retained commands are ignored. `HA_MQTT_DISABLED=1` always wins |
+| `HA_MQTT_HOST` / `HA_MQTT_PORT` / `HA_MQTT_USER` | — / `1883` / — | Broker. With `HA_MQTT_HOST` unset the `mqtt:` block of `FRIGATE_CONFIG` is read (in memory) |
+| `HA_MQTT_PASS` or `HA_MQTT_PASS_CMD` | — | Broker password, or a command that prints it (run without a shell, once per process; re-run after the broker rejects it). Never logged |
+| `HA_MQTT_PREFIX` / `HA_MQTT_DISCOVERY_PREFIX` | `tapo_c660_direct` / `homeassistant` | Topic and entity-id prefix; HA discovery prefix |
+| `HA_MQTT_DEVICE_NAME` / `HA_MQTT_VIEWER_URL` | `Tapo C660 Direct` / — | HA device name and its "Visit" link |
+| `HA_STREAM_HOLD` | `0` | `1` keeps the 720p go2rtc publisher (`tapo_c660_720p`) running with no viewer open, so an HA camera reading that go2rtc stream always has a low-latency feed. Needs `GO2RTC_HTTP_URL`. The bridge's live-stream switch toggles the same hold |
+| `FRAME_ANCESTORS` | — | Origins allowed to frame the viewer page (for example the HA frontend). Unset sends no framing header |
+| `CAMERA_NAME` | — | Display name on the viewer page (also on the C210 viewer). Letters, digits, spaces and `. _ - ( )` only |
+
+The go2rtc publishers report readiness (`producerReady`, used by the bridge's switch state) and reconnect with an exponential back-off (1.5 s, ×1.6, capped at 15 s, reset on connect). `/api/status` shows `features.haMqtt`, `features.haStreamHold`, `haBridge` and `haStream`.
+
+**Lovelace card.** [`cameras/tapo-c660/home-assistant/tapo-c660-viewer-card.js`](cameras/tapo-c660/home-assistant/tapo-c660-viewer-card.js) embeds the viewer in a dashboard, with a one-tap switch to a native HA camera and a pop-out. Copy it to `<HA config>/www/`, add `/local/tapo-c660-viewer-card.js` as a **JavaScript module** resource, then:
+
+```yaml
+type: custom:tapo-c660-viewer-card
+viewer_url: https://c660.example.com/      # required
+fallback_camera: camera.tapo_c660_direct   # optional
+entity_prefix: tapo_c660_direct            # optional, = HA_MQTT_PREFIX
+```
+
+The card loads the viewer with `embed=1&hidePopout=1` (the card has its own pop-out), so set the HA origin in the viewer's `FRAME_ANCESTORS` (and `ALLOWED_ORIGINS` if needed).
+
 ### Docker Compose
 
 ```bash

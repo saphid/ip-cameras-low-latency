@@ -686,6 +686,8 @@ async function main() {
       go2rtc: false,
       frigate: false,
       homeAssistant: false,
+      haMqtt: false,
+      haStreamHold: false,
       ptzDirect: true,
     });
     assert.equal(statusText.includes(MOCK_PASS), false, 'password leaked in /api/status');
@@ -740,6 +742,76 @@ async function main() {
         presetHidden: document.getElementById('pad-preset').classList.contains('feature-hidden'),
       }));
       assert.equal(uiFlags.presetHidden, true, 'preset button hidden when the preset is unavailable');
+
+      // hidePopout=1 (embedders with their own pop-out, e.g. the Lovelace card) hides the viewer's pop-out button
+      {
+        const embedPage = await context.newPage();
+        const popoutDisplay = async (query) => {
+          await embedPage.goto(`${baseUrl}/?stream=720p&${query}`, { waitUntil: 'domcontentloaded' });
+          return embedPage.evaluate(() => getComputedStyle(document.getElementById('popout-btn')).display);
+        };
+        assert.notEqual(await popoutDisplay('embed=1'), 'none', 'embedded: pop-out shown by default');
+        assert.equal(await popoutDisplay('embed=1&hidePopout=1'), 'none', 'embedded + hidePopout=1: pop-out hidden');
+        assert.equal(await popoutDisplay('hidePopout=1'), 'none', 'standalone page never shows the embed pop-out');
+        await embedPage.close();
+        console.log('  [PASS] Chrome hidePopout=1 hides the embedded pop-out button (default unchanged)');
+      }
+
+      // WebRTC fallback: go2rtc closes signaling once ICE connects; before the first frame has a size that close
+      // must not be treated as a failure (no OFFLINE, no reconnect loop)
+      {
+        const rtcPage = await context.newPage();
+        await rtcPage.route('**/api/status', async (route) => {
+          const real = await (await fetch(`${baseUrl}/api/status`)).json();
+          route.fulfill({ contentType: 'application/json', body: JSON.stringify({ ...real, features: { ...real.features, go2rtc: true } }) });
+        });
+        await rtcPage.addInitScript(() => {
+          window.__signalingOpened = 0;
+          const RealWS = window.WebSocket;
+          class FakeSignalingWS {
+            constructor(url) {
+              this.url = url;
+              this.readyState = 0;
+              window.__signalingOpened++;
+              setTimeout(() => { this.readyState = 1; this.onopen?.(); }, 10);
+            }
+            send(data) {
+              const msg = JSON.parse(data);
+              if (msg.type === 'webrtc/offer') {
+                setTimeout(() => this.onmessage?.({ data: JSON.stringify({ type: 'webrtc/answer', value: 'v=0' }) }), 10);
+              }
+            }
+            close() {
+              if (this.readyState === 3) return;
+              this.readyState = 3;
+              setTimeout(() => this.onclose?.({ code: 1000 }), 0);
+            }
+          }
+          window.WebSocket = function (url, ...rest) {
+            return String(url).includes('/api/ws?src=') ? new FakeSignalingWS(url) : new RealWS(url, ...rest);
+          };
+          Object.assign(window.WebSocket, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 });
+          window.RTCPeerConnection = class {
+            constructor() { this.connectionState = 'new'; }
+            addTransceiver() {}
+            async createOffer() { return { type: 'offer', sdp: 'v=0' }; }
+            async setLocalDescription() {}
+            async setRemoteDescription() {
+              // ICE connects, but no video track has arrived yet (videoWidth stays 0)
+              setTimeout(() => { this.connectionState = 'connected'; this.onconnectionstatechange?.(); }, 20);
+            }
+            async addIceCandidate() {}
+            close() { this.connectionState = 'closed'; }
+          };
+        });
+        await rtcPage.goto(`${baseUrl}/?stream=720p-webrtc`, { waitUntil: 'domcontentloaded' });
+        await rtcPage.waitForFunction(() => window.__signalingOpened >= 1, null, { timeout: 5_000 });
+        await sleep(3_500); // longer than the 2.5 s reconnect a spurious close would schedule
+        assert.equal(await rtcPage.evaluate(() => window.__signalingOpened), 1, 'expected signaling close must not reconnect');
+        assert.equal(/OFFLINE/.test(await rtcPage.locator('#mode-label').textContent()), false, 'must not show OFFLINE');
+        await rtcPage.close();
+        console.log('  [PASS] Chrome WebRTC: expected signaling close after ICE connect does not reconnect or show OFFLINE');
+      }
       const stopBoxNoPreset = await page.locator('#pad-stop').boundingBox();
 
       // Preset available (HA mocked at the route level): button shows, STOP keeps its place, tap POSTs the name
