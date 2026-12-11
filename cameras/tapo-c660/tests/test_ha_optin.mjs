@@ -29,6 +29,7 @@ import {
   splitCommand,
 } from '../ha_mqtt_bridge.mjs';
 import { HomeAssistantPTZ } from '../ptz_tracker.mjs';
+import { RawTapoStreamHub } from '../raw_stream_hub.mjs';
 import {
   RECONNECT_MAX_MS,
   RECONNECT_MIN_MS,
@@ -265,6 +266,25 @@ await test('splitCommand: argv split with quotes, no shell', () => {
   assert.deepEqual(splitCommand('secret-tool lookup service "mqtt viewer"'), ['secret-tool', 'lookup', 'service', 'mqtt viewer']);
   assert.deepEqual(splitCommand(`a 'b c' "" d`), ['a', 'b c', '', 'd']);
   assert.throws(() => splitCommand('a "b'), /Unterminated/);
+});
+
+await test('stream credentials from FRIGATE_CONFIG are re-read per connect; env credentials are fixed', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'c660-creds-'));
+  const cfgFile = path.join(dir, 'config.yml');
+  const frigateYaml = (pass) => ['cameras:', '  c:', '    ffmpeg:', '      inputs:', `        - path: ${['tapo:/', '/u1:', pass, '@camhost'].join('')}`, ''].join('\n');
+  try {
+    fs.writeFileSync(cfgFile, frigateYaml('p1'), { mode: 0o600 });
+    const fromFile = loadConfig({ FRIGATE_CONFIG: cfgFile, TAPO_HOST: 'camhost' }, { envFile: '/nonexistent' });
+    assert.equal(fromFile.tapoStreamCredsFromFile, true);
+    const fromEnv = loadConfig({ TAPO_HOST: 'h', TAPO_STREAM_USER: 'u', TAPO_STREAM_PASS: 'p', FRIGATE_CONFIG: cfgFile }, { envFile: '/nonexistent' });
+    assert.equal(fromEnv.tapoStreamCredsFromFile, false);
+    const hub = new RawTapoStreamHub({ configPath: cfgFile });
+    assert.equal(hub._getCreds().pass, 'p1');
+    fs.writeFileSync(cfgFile, frigateYaml('p2'));
+    assert.equal(hub._getCreds().pass, 'p2', 'a password changed in the Frigate config is used on the next connect');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 console.log('\n=== 2. Lovelace card config ===');
@@ -593,6 +613,43 @@ await test('WS PTZ step, stop and HW auto-track publish HA state at once (not on
   const detach2 = attachControlChannel({ ...client, ws: ws2 }, { ptz: fakePtz, tracker: fakeTracker, motorControl: createMotorControl(), haBridge: null });
   await handler2(JSON.stringify({ type: 'stop_move', reqId: 4 }), false);
   detach2?.();
+});
+
+await test('WS stop, move and joystick step cancel a follow that is still starting (follow not yet set)', async () => {
+  let msgHandler = null;
+  const sent = [];
+  const ws = {
+    isOpen: true, closed: false, bufferedBytes: 0,
+    onMessage(fn) { msgHandler = fn; }, onClose() { return () => {}; },
+    sendText(txt) { sent.push(JSON.parse(txt)); return true; }, close() { this.isOpen = false; },
+  };
+  const client = { ws, awaitingKey: false, backpressured: false, backpressuredSince: 0, oversizedDrainPending: false };
+  const stops = [];
+  const tracker = {
+    follow: null, // a startFollow is pending on its switch read: nothing is locked yet
+    addWsListener: () => () => {}, broadcast() {},
+    async stopFollow(opts) { stops.push(opts); },
+  };
+  const ptz = {
+    stopSupported: true, _capabilities: {},
+    async move() { return { ok: true, moved: ['right:5'], rttMs: 1 }; },
+    async stopMove() { return { ok: true }; },
+  };
+  const detach = attachControlChannel(client, { ptz, tracker, motorControl: createMotorControl(), stopRetryDelayMs: 10, haBridge: null });
+  try {
+    await msgHandler(JSON.stringify({ type: 'stop_move', reqId: 1 }), false);
+    await waitFor(() => sent.some((m) => m.cmd === 'stop_move'), 2000, 'stop ack');
+    assert.equal(stops.length, 1, 'stop_move ends a pending follow');
+    await msgHandler(Buffer.from([0x10, 5, 0, 0, 0, 2]), true);
+    await waitFor(() => sent.some((m) => m.type === 'ptz_ack' && m.seq === 2), 2000, 'step ack');
+    assert.equal(stops.length, 2, 'joystick step ends a pending follow');
+    await msgHandler(Buffer.from([0x10, 5, 0, 0x02, 0, 3]), true);
+    await waitFor(() => sent.some((m) => m.type === 'ptz_ack' && m.seq === 3), 2000, 'keep-follow step ack');
+    assert.equal(stops.length, 2, 'a step flagged keep-follow (0x02) leaves the follow alone');
+    assert.ok(stops.every((o) => o.restoreHw === false));
+  } finally {
+    detach?.();
+  }
 });
 
 await test('ON with go2rtc: HA_STREAM_HOLD=1 reports the hold enabled', async () => {

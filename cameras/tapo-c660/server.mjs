@@ -636,13 +636,17 @@ async function acquireStream(streamName) {
 
 const indexHtmlPath = path.join(__dirname, 'public', 'index.html');
 
+// Credentials from FRIGATE_CONFIG are re-read on every connect (a password changed there needs no restart);
+// credentials given in env are used as given.
 const rawHub = new RawTapoStreamHub({
   configPath: cfg.frigateConfig,
   idleShutdownMs: IDLE_SHUTDOWN_MS,
-  host: cfg.tapoHost,
-  port: cfg.tapoStreamPort,
-  user: cfg.tapoStreamUser,
-  pass: cfg.tapoStreamPass,
+  ...(cfg.tapoStreamCredsFromFile ? {} : {
+    host: cfg.tapoHost,
+    port: cfg.tapoStreamPort,
+    user: cfg.tapoStreamUser,
+    pass: cfg.tapoStreamPass,
+  }),
 });
 
 const haPtz = (cfg.haUrl && (cfg.haToken || cfg.haUserLabel))
@@ -1078,7 +1082,8 @@ const server = http.createServer(async (req, res) => {
         yDeg = Math.round(-dy * maxStep);
       }
       const moveGen = ++serverMotorControl.gen;
-      if (tracker.follow) await tracker.stopFollow({ restoreHw: false });
+      // Unconditionally: also cancels a follow still starting (awaiting its switch read), not only a locked one
+      await tracker.stopFollow({ restoreHw: false });
       if (clientGone || res.destroyed || moveGen !== serverMotorControl.gen) {
         if (!res.destroyed && !res.headersSent) {
           sendJson(res, 409, { ok: false, cancelled: true, error: 'Superseded by stop or disconnect' });
@@ -1110,7 +1115,10 @@ const server = http.createServer(async (req, res) => {
       await readJsonBody(req);
       serverMotorControl.gen++;
       clearMotorDeadmanTimer(serverMotorControl);
-      const result = await confirmManualStop(serverMotorControl, ptz, 'http-stop');
+      // Send the motor stop first, then end any follow so it cannot steer the camera again
+      const stopPromise = confirmManualStop(serverMotorControl, ptz, 'http-stop');
+      tracker.stopFollow({ restoreHw: false }).catch(() => {});
+      const result = await stopPromise;
       haBridge?.publishState();
       sendJson(res, 200, { ...result, ok: result?.ok === true });
     } catch (err) {
@@ -1614,7 +1622,7 @@ export function attachControlChannel(
       const stepGen = ++mc.gen;
       const shouldCancelFollow = (flags & 0x02) === 0;
       try {
-        if (shouldCancelFollow && trackerInst.follow) {
+        if (shouldCancelFollow && typeof trackerInst.stopFollow === 'function') {
           await trackerInst.stopFollow({ restoreHw: false });
         }
         if (closed || !client.ws.isOpen || stepGen !== mc.gen) {
@@ -1739,7 +1747,7 @@ export function attachControlChannel(
         }
 
         const moveGen = ++mc.gen;
-        if (trackerInst.follow) await trackerInst.stopFollow({ restoreHw: false });
+        if (typeof trackerInst.stopFollow === 'function') await trackerInst.stopFollow({ restoreHw: false });
 
         if (closed || !client.ws.isOpen || moveGen !== mc.gen) {
           if (!closed && client.ws.isOpen) {
@@ -1835,7 +1843,9 @@ export function attachControlChannel(
       } else if (msg.type === 'stop_move') {
         mc.gen++;
         clearMotorDeadmanTimer(mc);
-        const result = await confirmManualStop(mc, ptzInst, 'stop_move', { retryDelayMs: stopRetryDelayMs });
+        const stopPromise = confirmManualStop(mc, ptzInst, 'stop_move', { retryDelayMs: stopRetryDelayMs });
+        if (typeof trackerInst.stopFollow === 'function') trackerInst.stopFollow({ restoreHw: false }).catch(() => {});
+        const result = await stopPromise;
         bridgeInst?.publishState();
         if (!closed && client.ws.isOpen) {
           sendWsJson(client, { ...result, type: 'cmd_ack', cmd: 'stop_move', reqId, ok: result?.ok === true });

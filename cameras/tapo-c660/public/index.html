@@ -3274,16 +3274,16 @@
 
     async function initViewer() {
       setZoom(1.0);
-      try {
-        const ctrl = new AbortController();
-        const t = setTimeout(() => ctrl.abort(), 800);
-        const r = await fetch('./api/status', { signal: ctrl.signal });
-        clearTimeout(t);
-        if (r.ok) {
-          const st = await r.json();
-          if (st && st.features) applyServerFeatures(st.features);
-        }
-      } catch {}
+      // Wait at most 800 ms for the server's features before the first mount. If the answer is slower
+      // (a relayed tailnet link), keep waiting in the background and apply it when it comes, so the
+      // go2rtc WebRTC/MSE fallback and the Frigate controls still turn on.
+      const statusP = fetch('./api/status', { signal: AbortSignal.timeout(15_000) })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((st) => (st && st.features ? st.features : null))
+        .catch(() => null);
+      const early = await Promise.race([statusP, new Promise((r) => setTimeout(() => r(undefined), 800))]);
+      if (early) applyServerFeatures(early);
+      else if (early === undefined) statusP.then((f) => { if (f) applyServerFeatures(f); });
       if (!serverFeatures.go2rtc && !isWebCodecsMode(currentMode)) {
         currentMode = currentMode === '720p-webrtc' ? '720p' : '4k';
       }

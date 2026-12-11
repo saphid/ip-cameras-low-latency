@@ -757,6 +757,21 @@ async function main() {
         console.log('  [PASS] Chrome hidePopout=1 hides the embedded pop-out button (default unchanged)');
       }
 
+      // A slow /api/status (> 800 ms) no longer leaves the go2rtc fallback and Frigate controls off for good
+      {
+        const slowPage = await context.newPage();
+        await slowPage.route('**/api/status', async (route) => {
+          const real = await (await fetch(`${baseUrl}/api/status`)).json();
+          await sleep(1500);
+          route.fulfill({ contentType: 'application/json', body: JSON.stringify({ ...real, features: { ...real.features, go2rtc: true, frigate: true } }) });
+        });
+        await slowPage.goto(`${baseUrl}/?stream=720p`, { waitUntil: 'domcontentloaded' });
+        await slowPage.waitForFunction(() => window.__viewerState?.().features?.go2rtc === true, null, { timeout: 5_000 });
+        assert.equal(await slowPage.evaluate(() => document.getElementById('people-pill').classList.contains('feature-hidden')), false);
+        await slowPage.close();
+        console.log('  [PASS] Chrome slow /api/status: features applied when the answer arrives');
+      }
+
       // WebRTC fallback: go2rtc closes signaling once ICE connects; before the first frame has a size that close
       // must not be treated as a failure (no OFFLINE, no reconnect loop)
       {

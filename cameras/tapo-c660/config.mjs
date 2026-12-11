@@ -213,12 +213,14 @@ export function loadConfig(env = process.env, { envFile = null, repoRoot = REPO_
   if (tapoStreamPass === '') tapoStreamPass = null;
 
   let resolvedStreamPort = tapoStreamPort;
+  let tapoStreamCredsFromFile = false;
   if ((!tapoHost || !tapoStreamUser || !tapoStreamPass) && frigateConfig) {
     try {
       const fromFile = loadTapoCredsFromFrigateConfig(frigateConfig, tapoStreamPort);
       if (!tapoHost) tapoHost = fromFile.host;
       if (!tapoStreamUser) tapoStreamUser = fromFile.user;
       if (!tapoStreamPass) tapoStreamPass = fromFile.pass;
+      tapoStreamCredsFromFile = true;
       if (merged.TAPO_STREAM_PORT === undefined && merged.RAW_STREAM_PORT === undefined) {
         resolvedStreamPort = fromFile.port;
       }
@@ -275,6 +277,8 @@ export function loadConfig(env = process.env, { envFile = null, repoRoot = REPO_
     tapoControlPort,
     tapoStreamUser,
     tapoStreamPass,
+    // true when stream user/pass were filled from FRIGATE_CONFIG (the stream hub then re-reads it per connect)
+    tapoStreamCredsFromFile,
     tapoCloudPass,
     tapoCloudPassCmd,
     frigateConfig,

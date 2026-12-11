@@ -1968,7 +1968,18 @@
     if (!data || !Array.isArray(data.cameras)) return;
     for (const c of data.cameras) {
       const cam = CAMERA_MAP.get(c.id);
-      if (!cam || typeof c.name !== 'string' || !c.name) continue;
+      if (!cam) continue;
+      // Server-configured "open standalone" link (*_PUBLIC_URL); http(s) or same-origin relative only
+      if (typeof c.standaloneUrl === 'string' && c.standaloneUrl) {
+        try {
+          const u = new URL(c.standaloneUrl, location.href);
+          if (u.protocol === 'http:' || u.protocol === 'https:') {
+            cam.standaloneUrl = c.standaloneUrl;
+            if (currentView === c.id) btnOpenStandalone.href = c.standaloneUrl;
+          }
+        } catch {}
+      }
+      if (typeof c.name !== 'string' || !c.name) continue;
       tiles.get(c.id)?.setName(c.name);
       cam.name = c.name;
       const tab = document.getElementById(`tab-${c.id}`);
