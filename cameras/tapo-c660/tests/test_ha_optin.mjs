@@ -36,6 +36,10 @@ import {
   TapoPublisher,
   attachControlChannel,
   createMotorControl,
+  originPolicy as serverOriginPolicy,
+  rawHubOptions,
+  server as viewerServer,
+  tracker as serverTracker,
   getHaStreamEnabled,
   setHaStreamEnabled,
 } from '../server.mjs';
@@ -274,14 +278,22 @@ await test('stream credentials from FRIGATE_CONFIG are re-read per connect; env 
   const frigateYaml = (pass) => ['cameras:', '  c:', '    ffmpeg:', '      inputs:', `        - path: ${['tapo:/', '/u1:', pass, '@camhost'].join('')}`, ''].join('\n');
   try {
     fs.writeFileSync(cfgFile, frigateYaml('p1'), { mode: 0o600 });
-    const fromFile = loadConfig({ FRIGATE_CONFIG: cfgFile, TAPO_HOST: 'camhost' }, { envFile: '/nonexistent' });
+    const fromFile = loadConfig({ FRIGATE_CONFIG: cfgFile }, { envFile: '/nonexistent' });
     assert.equal(fromFile.tapoStreamCredsFromFile, true);
     const fromEnv = loadConfig({ TAPO_HOST: 'h', TAPO_STREAM_USER: 'u', TAPO_STREAM_PASS: 'p', FRIGATE_CONFIG: cfgFile }, { envFile: '/nonexistent' });
     assert.equal(fromEnv.tapoStreamCredsFromFile, false);
-    const hub = new RawTapoStreamHub({ configPath: cfgFile });
+    // The server's hub wiring: file credentials are not pinned, so each connect re-reads the file
+    const fileOpts = rawHubOptions(fromFile, 1000);
+    assert.equal('pass' in fileOpts || 'host' in fileOpts, false);
+    const hub = new RawTapoStreamHub(fileOpts);
     assert.equal(hub._getCreds().pass, 'p1');
     fs.writeFileSync(cfgFile, frigateYaml('p2'));
     assert.equal(hub._getCreds().pass, 'p2', 'a password changed in the Frigate config is used on the next connect');
+    // Mixed: TAPO_HOST / TAPO_STREAM_PORT from env, user/pass from the file -> env host and port win
+    const mixed = loadConfig({ FRIGATE_CONFIG: cfgFile, TAPO_HOST: 'envhost', TAPO_STREAM_PORT: '9999' }, { envFile: '/nonexistent' });
+    assert.equal(mixed.tapoStreamCredsFromFile, false);
+    const mixedCreds = new RawTapoStreamHub(rawHubOptions(mixed, 1000))._getCreds();
+    assert.deepEqual([mixedCreds.host, mixedCreds.port, mixedCreds.user, mixedCreds.pass], ['envhost', 9999, 'u1', 'p2']);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -634,6 +646,7 @@ await test('WS stop, move and joystick step cancel a follow that is still starti
     stopSupported: true, _capabilities: {},
     async move() { return { ok: true, moved: ['right:5'], rttMs: 1 }; },
     async stopMove() { return { ok: true }; },
+    async manualMove() { return { ok: true }; },
   };
   const detach = attachControlChannel(client, { ptz, tracker, motorControl: createMotorControl(), stopRetryDelayMs: 10, haBridge: null });
   try {
@@ -643,12 +656,41 @@ await test('WS stop, move and joystick step cancel a follow that is still starti
     await msgHandler(Buffer.from([0x10, 5, 0, 0, 0, 2]), true);
     await waitFor(() => sent.some((m) => m.type === 'ptz_ack' && m.seq === 2), 2000, 'step ack');
     assert.equal(stops.length, 2, 'joystick step ends a pending follow');
+    await msgHandler(JSON.stringify({ type: 'manual_move', xSpeed: 30, ySpeed: 0, reqId: 4 }), false);
+    await waitFor(() => sent.some((m) => m.reqId === 4), 2000, 'manual_move ack');
+    assert.equal(stops.length, 3, 'WS manual_move ends a pending follow');
+    await msgHandler(JSON.stringify({ type: 'stop_move', reqId: 5 }), false);
+    await waitFor(() => sent.some((m) => m.reqId === 5), 2000, 'stop ack 2');
+    stops.length = 2; // reset to the count before manual_move + its stop
     await msgHandler(Buffer.from([0x10, 5, 0, 0x02, 0, 3]), true);
     await waitFor(() => sent.some((m) => m.type === 'ptz_ack' && m.seq === 3), 2000, 'keep-follow step ack');
     assert.equal(stops.length, 2, 'a step flagged keep-follow (0x02) leaves the follow alone');
     assert.ok(stops.every((o) => o.restoreHw === false));
   } finally {
     detach?.();
+  }
+});
+
+await test('HTTP move and stop end a follow even while it is still starting', async () => {
+  await new Promise((r) => viewerServer.listen(0, '127.0.0.1', r));
+  const port = viewerServer.address().port;
+  serverOriginPolicy.setBoundPort(port);
+  const base = `http://127.0.0.1:${port}`;
+  const realStop = serverTracker.stopFollow;
+  const calls = [];
+  serverTracker.stopFollow = async (opts) => { calls.push(opts); return serverTracker.getState(); };
+  try {
+    assert.equal(serverTracker.follow, null, 'nothing locked: only a pending follow could exist');
+    const post = (p, body) => fetch(`${base}${p}`, { method: 'POST', headers: { Origin: base, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    await post('/api/ptz/move', { xDeg: 5, yDeg: 0 });
+    assert.equal(calls.length, 1, 'HTTP move ends a pending follow');
+    await post('/api/ptz/stop', {});
+    assert.equal(calls.length, 2, 'HTTP stop ends the follow');
+    assert.ok(calls.every((o) => o.restoreHw === false));
+  } finally {
+    serverTracker.stopFollow = realStop;
+    await new Promise((r) => viewerServer.close(() => r()));
+    viewerServer.closeAllConnections?.();
   }
 });
 

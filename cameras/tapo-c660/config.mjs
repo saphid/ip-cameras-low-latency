@@ -220,7 +220,10 @@ export function loadConfig(env = process.env, { envFile = null, repoRoot = REPO_
       if (!tapoHost) tapoHost = fromFile.host;
       if (!tapoStreamUser) tapoStreamUser = fromFile.user;
       if (!tapoStreamPass) tapoStreamPass = fromFile.pass;
-      tapoStreamCredsFromFile = true;
+      // Only when host, user, pass and port ALL come from the file may the stream hub re-read it per connect;
+      // any of them set in env pins the whole set (so env host/port are never replaced by the file's).
+      tapoStreamCredsFromFile = !(merged.TAPO_HOST || '').trim() && !(merged.TAPO_STREAM_USER || '').trim() &&
+        !merged.TAPO_STREAM_PASS && merged.TAPO_STREAM_PORT === undefined && merged.RAW_STREAM_PORT === undefined;
       if (merged.TAPO_STREAM_PORT === undefined && merged.RAW_STREAM_PORT === undefined) {
         resolvedStreamPort = fromFile.port;
       }

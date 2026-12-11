@@ -144,7 +144,7 @@ export function createOriginPolicy({
   };
 }
 
-const originPolicy = createOriginPolicy({
+export const originPolicy = createOriginPolicy({
   envAllowedOrigins: cfg.allowedOriginsRaw,
   defaultPublicOrigins: [],
   actualPort: Number.isInteger(PORT) && PORT > 0 ? PORT : null,
@@ -638,16 +638,19 @@ const indexHtmlPath = path.join(__dirname, 'public', 'index.html');
 
 // Credentials from FRIGATE_CONFIG are re-read on every connect (a password changed there needs no restart);
 // credentials given in env are used as given.
-const rawHub = new RawTapoStreamHub({
-  configPath: cfg.frigateConfig,
-  idleShutdownMs: IDLE_SHUTDOWN_MS,
-  ...(cfg.tapoStreamCredsFromFile ? {} : {
-    host: cfg.tapoHost,
-    port: cfg.tapoStreamPort,
-    user: cfg.tapoStreamUser,
-    pass: cfg.tapoStreamPass,
-  }),
-});
+export function rawHubOptions(c, idleShutdownMs) {
+  return {
+    configPath: c.frigateConfig,
+    idleShutdownMs,
+    ...(c.tapoStreamCredsFromFile ? {} : {
+      host: c.tapoHost,
+      port: c.tapoStreamPort,
+      user: c.tapoStreamUser,
+      pass: c.tapoStreamPass,
+    }),
+  };
+}
+const rawHub = new RawTapoStreamHub(rawHubOptions(cfg, IDLE_SHUTDOWN_MS));
 
 const haPtz = (cfg.haUrl && (cfg.haToken || cfg.haUserLabel))
   ? new HomeAssistantPTZ({
@@ -668,7 +671,7 @@ const ptz = new DirectTapoPTZ({
   daemonArgs: cfg.ptzDaemonArgs,
 });
 
-const tracker = new FrigatePersonTracker(ptz, {
+export const tracker = new FrigatePersonTracker(ptz, {
   frigateUrl: cfg.frigateUrl,
   frigateWsUrl: cfg.frigateWsUrl,
   camera: cfg.frigateCamera,
@@ -951,7 +954,8 @@ function encodeAnnexBKeyframeToJpeg({ codec, annexB }, { signal = null, timeoutM
   });
 }
 
-const server = http.createServer(async (req, res) => {
+// Exported (with tracker and originPolicy) for in-process tests; it only listens when run directly.
+export const server = http.createServer(async (req, res) => {
   if (!originPolicy.isHostAllowed(req)) {
     res.writeHead(403, { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' });
     res.end('Forbidden host');

@@ -3277,7 +3277,9 @@
       // Wait at most 800 ms for the server's features before the first mount. If the answer is slower
       // (a relayed tailnet link), keep waiting in the background and apply it when it comes, so the
       // go2rtc WebRTC/MSE fallback and the Frigate controls still turn on.
-      const statusP = fetch('./api/status', { signal: AbortSignal.timeout(15_000) })
+      const statusCtrl = new AbortController(); // (AbortSignal.timeout needs Safari 16+)
+      setTimeout(() => statusCtrl.abort(), 15_000);
+      const statusP = fetch('./api/status', { signal: statusCtrl.signal })
         .then((r) => (r.ok ? r.json() : null))
         .then((st) => (st && st.features ? st.features : null))
         .catch(() => null);
