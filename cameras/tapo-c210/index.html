@@ -589,9 +589,24 @@
       .pill { font-size: 11px; padding: 5px 9px; gap: 5px; }
       button.btn { font-size: 11px; padding: 5px 9px; }
     }
+    body.no-snap #snap-btn { display: none; }
+    /* bare=1: video only (plus the poster while connecting). The chrome keeps its layout box
+       but is invisible and takes no pointer events, so the video does not move and a tap on
+       the tile presses nothing. */
+    body.bare #stage > :not(#poster):not(#canvas):not(#video) {
+      visibility: hidden !important;
+      pointer-events: none !important;
+    }
+    body.no-fullscreen #fs-btn { display: none; }
   </style>
 </head>
 <body>
+  <script>
+    // Runs before first paint, so a bare=1 tile never flashes its controls.
+    if (new URLSearchParams(location.search).get('bare') === '1') document.body.classList.add('bare');
+    // A frame without the fullscreen permission gets no Fullscreen button, since it could not work.
+    if (document.fullscreenEnabled === false) document.body.classList.add('no-fullscreen');
+  </script>
   <div id="stage">
     <canvas id="canvas"></canvas>
     <video id="video" autoplay playsinline muted></video>
@@ -714,6 +729,9 @@
     const ZOOM_PRESETS = [1.0, 1.6, 2.2];
 
     const params = new URLSearchParams(location.search);
+    // noSnap=1: embedders that cannot save files (a sandboxed kiosk frame) hide Snapshot
+    // instead of showing a button that cannot work.
+    if (params.get('noSnap') === '1') document.body.classList.add('no-snap');
     const reqStream = params.get('stream');
     let currentMode = VALID_MODES.has(reqStream) ? reqStream : '2k';
 
@@ -3247,6 +3265,107 @@
       latText: latLabel.textContent,
       ptzText: ptzLabel.textContent,
     });
+
+    /* ===================== BARE MODE + PARENT MESSAGE API ===================== */
+    // bare=1 shows only the video (the inline script after <body> sets the class before first paint).
+    // A page that frames this viewer can switch bare mode live, with no reconnect, and mute/unmute:
+    //   parent -> viewer: { type: 'viewer:set', bare?: boolean, muted?: boolean }
+    //   viewer -> parent: { type: 'viewer:state', bare, muted, live, hasAudio, audioBlocked }
+    // viewer:state is posted on load, on every change, and in reply to every viewer:set.
+    // audioBlocked: the parent asked for sound and the browser's autoplay rules refused it, so
+    // the viewer stayed muted. A later unmute request or a tap inside the frame can retry.
+    const isEmbedded = window.parent !== window;
+    const isBare = () => document.body.classList.contains('bare');
+    let parentAudioBlocked = false;
+    let parentUnmuteCheck = null;
+    let lastPostedViewerState = '';
+
+    function setBare(on) {
+      if (on === isBare()) return;
+      document.body.classList.toggle('bare', on);
+      if (on) {
+        document.activeElement?.blur?.();
+      } else {
+        bumpIdle(); // an enlarged tile shows its controls at full strength, as after a touch
+      }
+    }
+
+    function viewerHasAudio() {
+      if (audioChunksReceived > 0) return true;
+      const src = videoEl.srcObject;
+      if (src && typeof src.getAudioTracks === 'function' && src.getAudioTracks().length > 0) return true;
+      return (videoEl.webkitAudioDecodedByteCount || 0) > 0 || videoEl.mozHasAudio === true;
+    }
+
+    function postViewerState(force = false) {
+      if (!isEmbedded) return;
+      const state = {
+        type: 'viewer:state',
+        bare: isBare(),
+        muted: !wantUnmuted || !(parseFloat(volSlider.value) > 0),
+        live: framesPresented > 0 && !isStale && !pausedByVisibility && !document.hidden,
+        hasAudio: viewerHasAudio(),
+        audioBlocked: parentAudioBlocked,
+      };
+      const key = JSON.stringify(state);
+      if (!force && key === lastPostedViewerState) return;
+      lastPostedViewerState = key;
+      window.parent.postMessage(state, '*');
+    }
+
+    function audioIsPlaying() {
+      // MSE/WebRTC modes play sound through the <video>; WebCodecs modes through the AudioContext.
+      if (videoEl.classList.contains('visible')) return !videoEl.muted && !videoEl.paused;
+      return audioEngine.audioContextState === 'running';
+    }
+
+    function setMutedFromParent(muted) {
+      clearTimeout(parentUnmuteCheck);
+      parentAudioBlocked = false;
+      if (muted) {
+        if (wantUnmuted) { wantUnmuted = false; syncAudioUI(); }
+        return;
+      }
+      if (!(parseFloat(volSlider.value) > 0)) volSlider.value = '1';
+      unmute();
+      // Without user activation the AudioContext stays suspended, and Chrome pauses a <video>
+      // that is unmuted. Give the browser a moment, then go back to muted (the picture keeps
+      // playing) and report the block.
+      parentUnmuteCheck = setTimeout(() => {
+        if (!wantUnmuted || pausedByVisibility || document.hidden || audioIsPlaying()) return;
+        parentAudioBlocked = true;
+        wantUnmuted = false;
+        syncAudioUI();
+        if (videoEl.classList.contains('visible') && videoEl.paused) videoEl.play().catch(() => {});
+        postViewerState();
+      }, 800);
+    }
+
+    // In bare mode no input reaches the viewer: these events stop here, ahead of every other
+    // listener. End events (pointerup, keyup, ...) still pass, so a control held before the
+    // switch is released. A tap after a blocked unmute is the gesture the browser wanted.
+    for (const type of ['pointerdown', 'mousedown', 'touchstart', 'click', 'dblclick', 'auxclick', 'contextmenu', 'wheel', 'keydown']) {
+      window.addEventListener(type, (e) => {
+        if (!isBare()) return;
+        e.stopImmediatePropagation();
+        if (type === 'pointerdown' && parentAudioBlocked) setMutedFromParent(false);
+      }, true);
+    }
+
+    window.addEventListener('message', (e) => {
+      if (!isEmbedded || e.source !== window.parent) return;
+      const msg = e.data;
+      if (!msg || typeof msg !== 'object' || msg.type !== 'viewer:set') return;
+      if (typeof msg.bare === 'boolean') setBare(msg.bare);
+      if (typeof msg.muted === 'boolean') setMutedFromParent(msg.muted);
+      postViewerState(true);
+    });
+
+    if (isEmbedded) {
+      postViewerState(true);
+      // Cheap poll (deduplicated) so live/drop, audio arrival and in-viewer mute changes reach the parent.
+      setInterval(postViewerState, 400);
+    }
 
     setZoom(1.0);
     mountStream(currentMode);

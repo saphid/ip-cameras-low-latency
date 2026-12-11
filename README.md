@@ -157,6 +157,43 @@ Ready-to-adapt units live in [`deploy/`](deploy/):
 
 Behind an HTTPS reverse proxy (Tailscale Serve, Caddy, nginx), set `ALLOWED_ORIGINS=https://your-host.example` in `.env` so Host/Origin/WebSocket checks accept your public origin.
 
+### Embedding Camera Pages in Another Origin
+
+By default the hub only lets its own origin frame the camera pages it proxies under `/cam/:id/` (`frame-ancestors 'self'` + `X-Frame-Options: SAMEORIGIN`). To embed one in a page served from another origin (for example a wall screen's sandboxed iframe), list that origin in `.env`:
+
+```bash
+FRAME_ANCESTORS=https://screen.example.com
+```
+
+- Space- or comma-separated plain `http(s)://host[:port]` origins only; anything else is ignored with a startup warning, so the value cannot inject other CSP directives.
+- Only the proxied camera pages gain the extra `frame-ancestors` entries (and drop `X-Frame-Options`, which cannot list origins). The hub page `/` always stays `frame-ancestors 'self'`.
+- Use an `https` embedder so the viewer keeps a secure context; WebCodecs needs one.
+- A sandboxed iframe needs `allow-scripts allow-same-origin`; without `allow-same-origin` the viewer's WebSocket and API requests carry `Origin: null` and the hub's origin checks reject them.
+- If the embedding frame is sandboxed without downloads, add `noSnap=1` to the camera URL (for example `/cam/tapo-c660/?noSnap=1`) to hide the 📷 Snap button, which cannot save files there. It is opt-in and independent of `embed=1`.
+- If the frame has no `fullscreen` permission (`allow="fullscreen"`), the viewer hides its ⛶ Fullscreen button, so a kiosk never gets a button that does nothing.
+
+#### Bare tiles and the message API
+
+Add `bare=1` to show only the video (and the snapshot poster while connecting): no bars, buttons, stats, status chips, unmute prompt, PTZ pad, zones or detection boxes. The stream, transport and audio are the same as the full viewer. The hidden controls keep their layout box, so the video does not move, and in bare mode the viewer ignores taps, clicks, wheel and keys, so a tap on the tile presses nothing.
+
+The page that frames the viewer can change it live with `postMessage`, with no reload or reconnect:
+
+```js
+const cam = document.querySelector('iframe#cam').contentWindow;
+cam.postMessage({ type: 'viewer:set', bare: false }, '*'); // enlarge: full controls at once
+cam.postMessage({ type: 'viewer:set', bare: true }, '*');  // back to a bare tile
+cam.postMessage({ type: 'viewer:set', muted: false }, '*'); // sound on (autoplay rules apply)
+
+addEventListener('message', (e) => {
+  if (e.source !== cam || e.data?.type !== 'viewer:state') return;
+  const { bare, muted, live, hasAudio, audioBlocked } = e.data;
+});
+```
+
+- The viewer accepts messages only from `window.parent` and ignores unknown types and non-boolean values. Every `viewer:set` (even one with no fields) gets a `viewer:state` reply.
+- It posts `viewer:state` to the parent (target `'*'`; the message holds no secrets) on load, on every change and when the stream goes live or drops: `live` means frames are arriving, `hasAudio` that the stream carries audio.
+- If the browser's autoplay rules refuse an unmute (no user gesture yet; in Chrome, `allow="autoplay"` on the iframe lets a gesture on the parent page count), the viewer stays muted and reports `muted: true, audioBlocked: true`. The next `muted: false` or a tap on the tile retries.
+
 ### Docker Compose
 
 ```bash
@@ -204,6 +241,7 @@ npm run test:hub
 ## Security & Privacy Highlights
 
 - **Loopback-only by default (`127.0.0.1`)** with strict `Host`, `Origin`, `Sec-Fetch-Site`, exact `application/json` `Content-Type`, path-traversal rejection, and bounded bodies.
+- **Same-origin framing by default:** camera pages under `/cam/` can only be framed by the hub unless you opt other origins in with `FRAME_ANCESTORS`; the hub page itself is never framable cross-origin.
 - **Zero idle connections:** Multiplexed streams tear down automatically when viewers disconnect or background tabs.
 - **Physical PTZ safety:** Read-only discovery, explicit-action `Stop` verification, camera-side `PT2S` timeout + server deadman fencing, auth circuit breakers, and single-queue hardware auto-track serialization.
 - **Automated leak gate:** `npm run audit:privacy` blocks private IPs, tailnet/Nabu Casa domains, home paths, secret-manager URIs, MACs, tokens, and media captures.
