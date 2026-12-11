@@ -256,6 +256,18 @@ try {
   assert.equal((await page.textContent('#tab-back-deck')).trim(), 'Garden');
   assert.equal((await page.textContent('.cam-tile[data-cam="back-deck"] .tile-name')).trim(), 'Garden');
 
+  // "Open standalone" follows the server's *_PUBLIC_URL (from /api/cameras), not the page's built-in ./cam/<id>/
+  {
+    const standalonePage = await browser.newPage();
+    await standalonePage.goto(`http://127.0.0.1:${hubPort}/#back-deck`, { waitUntil: 'domcontentloaded' });
+    await standalonePage.waitForFunction(
+      (want) => document.getElementById('btn-open-standalone').getAttribute('href') === want,
+      `http://127.0.0.1:${upPort}/`, { timeout: 4000 }
+    );
+    await standalonePage.close();
+    console.log('PASS Chrome hub: open-standalone uses the server-configured URL');
+  }
+
   // Scene: runner (red/blue) in the garden, visitor (yellow/black) already on the C660
   const RUNNER = { torso: '#dc2828', legs: '#283cd2' };
   const VISITOR = { torso: '#e6d228', legs: '#141414' };
