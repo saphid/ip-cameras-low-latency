@@ -1,16 +1,20 @@
 /**
- * Optional Home Assistant PTZ Fallback (Long-Lived Access Token)
+ * Optional Home Assistant PTZ Fallback (Long-Lived Access Token or trusted_networks session)
  * + Optional Frigate Live Person Detection & Tap-to-Auto-Follow Engine.
  *
  * Works 100% standalone when HA_URL/HA_TOKEN and/or FRIGATE_URL are unset:
- * - HomeAssistantPTZ uses standard Home Assistant Long-Lived Access Tokens
- *   (`HA_URL` + `HA_TOKEN`) with configurable `HA_ENTITY_PREFIX`.
+ * - HomeAssistantPTZ uses a Home Assistant Long-Lived Access Token (`HA_URL` + `HA_TOKEN`),
+ *   or, when HA_TOKEN is unset and `HA_USER_LABEL` is set, HA's trusted_networks login flow
+ *   as that user (short-lived session, revoked after 15 min idle). Entity names follow
+ *   `HA_ENTITY_PREFIX`.
  * - FrigatePersonTracker connects to Frigate WS/REST ONLY when `frigateUrl`
  *   is configured; otherwise runs cleanly in camera-only mode with zero errors.
  * - Single-flight serialized PTZ queue, verified dual-switch baseline capture
  *   & rollback, cancellation guards, and aim confirmation before NPU handoff.
  */
 
+const HA_CLIENT_ID = 'http://127.0.0.1/';
+const HA_IDLE_REVOKE_MS = 15 * 60_000;
 const FOLLOW_STEP_COOLDOWN_DIRECT_MS = 450;
 const FOLLOW_STEP_COOLDOWN_HA_MS = 900;
 const FOLLOW_LOST_TIMEOUT_MS = 25_000;
@@ -75,9 +79,17 @@ function deriveWsUrl(httpUrl) {
 }
 
 export class HomeAssistantPTZ {
-  constructor({ url = null, token = null, entityPrefix = 'tapo_c660' } = {}) {
+  constructor({ url = null, token = null, userLabel = null, entityPrefix = 'tapo_c660', idleRevokeMs = HA_IDLE_REVOKE_MS } = {}) {
     this.url = url ? String(url).replace(/\/+$/, '') : null;
     this.token = token ? String(token).trim() : null;
+    // trusted_networks session (only when no long-lived token is configured)
+    this.userLabel = !this.token && userLabel ? String(userLabel).trim() || null : null;
+    this.idleRevokeMs = idleRevokeMs;
+    this.accessToken = null;
+    this.refreshToken = null;
+    this.expiresAt = 0;
+    this.idleTimer = null;
+    this.authPromise = null;
     this.entityPrefix = String(entityPrefix || 'tapo_c660').trim() || 'tapo_c660';
     this.lastAngle = null;
     this.queue = Promise.resolve();
@@ -141,23 +153,130 @@ export class HomeAssistantPTZ {
     return `button.${this.entityPrefix}_move_${dir}`;
   }
 
-  async revoke() {
-    // Long-lived access token requires no session revocation
+  _bumpIdle() {
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = null;
+      this.revoke().catch(() => {});
+    }, this.idleRevokeMs);
+    this.idleTimer.unref?.();
   }
 
-  async haRequest(reqPath, payload = null) {
-    if (!this.url || !this.token) {
-      throw new Error('Home Assistant URL and HA_TOKEN are required');
+  async _mintSession() {
+    const f1 = await fetch(`${this.url}/auth/login_flow`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ client_id: HA_CLIENT_ID, handler: ['trusted_networks', null], redirect_uri: HA_CLIENT_ID }),
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!f1.ok) throw new Error(`HA login_flow failed (${f1.status})`);
+    const flow = await f1.json();
+    let userId = null;
+    for (const field of flow.data_schema || []) {
+      if (field.name === 'user') {
+        for (const [val, lbl] of field.options || []) {
+          if (lbl === this.userLabel) { userId = val; break; }
+        }
+      }
     }
+    if (!userId) throw new Error('HA trusted_networks user not found');
+    const f2 = await fetch(`${this.url}/auth/login_flow/${flow.flow_id}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ user: userId, client_id: HA_CLIENT_ID }),
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!f2.ok) throw new Error(`HA login_flow step2 failed (${f2.status})`);
+    const entry = await f2.json();
+    let code = entry.result;
+    if (typeof code === 'string' && code.includes('code=')) {
+      code = new URL(code).searchParams.get('code');
+    }
+    const f3 = await fetch(`${this.url}/auth/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ grant_type: 'authorization_code', code, client_id: HA_CLIENT_ID }),
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!f3.ok) throw new Error(`HA token exchange failed (${f3.status})`);
+    const grant = await f3.json();
+    this.accessToken = grant.access_token;
+    this.refreshToken = grant.refresh_token;
+    this.expiresAt = Date.now() + ((grant.expires_in || 1800) - 90) * 1000;
+    this._bumpIdle();
+  }
+
+  async _refreshAccessToken() {
+    if (!this.refreshToken) return this._mintSession();
+    const res = await fetch(`${this.url}/auth/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: this.refreshToken, client_id: HA_CLIENT_ID }),
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!res.ok) {
+      this.accessToken = null;
+      this.refreshToken = null;
+      return this._mintSession();
+    }
+    const grant = await res.json();
+    this.accessToken = grant.access_token;
+    this.expiresAt = Date.now() + ((grant.expires_in || 1800) - 90) * 1000;
+    this._bumpIdle();
+  }
+
+  async _getToken() {
+    if (this.token) return this.token;
+    if (this.accessToken && Date.now() < this.expiresAt) {
+      this._bumpIdle();
+      return this.accessToken;
+    }
+    if (!this.authPromise) {
+      this.authPromise = (this.refreshToken ? this._refreshAccessToken() : this._mintSession())
+        .finally(() => { this.authPromise = null; });
+    }
+    await this.authPromise;
+    return this.accessToken;
+  }
+
+  /** Revoke a trusted_networks session (a long-lived token needs no revocation). */
+  async revoke() {
+    if (this.idleTimer) { clearTimeout(this.idleTimer); this.idleTimer = null; }
+    const rt = this.refreshToken;
+    this.accessToken = null;
+    this.refreshToken = null;
+    this.expiresAt = 0;
+    if (!rt || !this.url) return;
+    try {
+      await fetch(`${this.url}/auth/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ action: 'revoke', token: rt }),
+        signal: AbortSignal.timeout(4000),
+      });
+    } catch {
+      // best effort
+    }
+  }
+
+  async haRequest(reqPath, payload = null, retry = true) {
+    if (!this.url || (!this.token && !this.userLabel)) {
+      throw new Error('Home Assistant URL and HA_TOKEN (or HA_USER_LABEL) are required');
+    }
+    const token = await this._getToken();
     const res = await fetch(`${this.url}${reqPath}`, {
       method: payload !== null ? 'POST' : 'GET',
       headers: {
-        Authorization: `Bearer ${this.token}`,
+        Authorization: `Bearer ${token}`,
         ...(payload !== null ? { 'Content-Type': 'application/json' } : {}),
       },
       ...(payload !== null ? { body: JSON.stringify(payload) } : {}),
       signal: AbortSignal.timeout(6000),
     });
+    if (res.status === 401 && retry && !this.token) {
+      this.accessToken = null;
+      return this.haRequest(reqPath, payload, false);
+    }
     if (!res.ok) {
       throw new Error(`HA ${reqPath} failed (${res.status})`);
     }
@@ -416,11 +535,22 @@ export class FrigatePersonTracker {
     this.pruneTimer = null;
 
     // Auto-follow state
-    this.follow = null;
+    this.follow = null; // { id, label, sub_label, lastBox, lastSeenAt, startedAt, status: 'locked'|'searching'|'npu-handoff', lastMoveAt, pausedHwTrack, handoffEnabledHw, priorHwSwitches, generation }
     this.followGeneration = 0;
     this.pendingHwRestore = null;
     this.lastHwRestoreError = null;
+    this._pendingHwOps = new Set();
+    this._explicitHwGen = 0;
     this.lastBroadcast = 0;
+  }
+
+  _trackHwOp(promise) {
+    this._pendingHwOps.add(promise);
+    const cleanup = () => {
+      this._pendingHwOps.delete(promise);
+    };
+    promise.then(cleanup, cleanup);
+    return promise;
   }
 
   _hasSmartTrackSwitch(swRes = null) {
@@ -494,6 +624,7 @@ export class FrigatePersonTracker {
 
     let toApply = { ...cleanBaseline };
     if (onlyChanged) {
+      // Treat unknown (null/undefined) current state as potentially changed — never assume unchanged
       const curAuto = typeof actualAuto === 'boolean' ? actualAuto : null;
       const curSmart = typeof actualSmart === 'boolean' ? actualSmart : null;
       const diff = this._computeRestoreSpec(cleanBaseline, curAuto, curSmart);
@@ -508,6 +639,7 @@ export class FrigatePersonTracker {
       }
     }
 
+    // Retain ownership of the baseline until BOTH switches in cleanBaseline are explicitly verified.
     this.pendingHwRestore = { ...cleanBaseline };
 
     const arg = this._formatHwSwitchArg(toApply);
@@ -668,7 +800,9 @@ export class FrigatePersonTracker {
             const upd = typeof msg.payload === 'string' ? JSON.parse(msg.payload) : msg.payload;
             this._handleTrackedUpdate(upd);
           }
-        } catch {}
+        } catch {
+          // ignore malformed frames
+        }
       };
       ws.onclose = () => {
         if (this.ws === ws) {
@@ -735,6 +869,7 @@ export class FrigatePersonTracker {
         if (!box) continue;
         activeIds.add(ev.id);
         const prev = this.objects.get(ev.id);
+        // Only overwrite if REST has newer or we don't have a recent WS update
         if (!prev || now - prev.updatedAt > 900) {
           this.objects.set(ev.id, {
             id: ev.id,
@@ -757,7 +892,9 @@ export class FrigatePersonTracker {
         this._stepAutoFollow();
         this.broadcast();
       }
-    } catch {}
+    } catch {
+      // ignore transient Frigate poll errors
+    }
   }
 
   _tick() {
@@ -771,6 +908,7 @@ export class FrigatePersonTracker {
     }
     if (this.follow) {
       if (this.follow.status === 'npu-handoff') {
+        // Camera's onboard 15fps NPU owns tracking; do not run software follow or timeout
         if (changed) this.broadcast();
         return;
       }
@@ -788,6 +926,7 @@ export class FrigatePersonTracker {
     const people = [...this.objects.values()].filter((o) => o.label === 'person');
     let target = id ? this.objects.get(id) : null;
     if (!target && typeof x === 'number' && typeof y === 'number') {
+      // Pick closest person box containing or near (x, y)
       let bestDist = Infinity;
       for (const p of people) {
         const [bx, by, bw, bh] = p.box;
@@ -805,6 +944,8 @@ export class FrigatePersonTracker {
 
     const now = Date.now();
 
+    // Optional NPU Handoff mode: aim directly at the person (single diagonal move),
+    // wait for that move, then enable onboard 15fps NPU auto-tracking and stop software loop.
     if (handoffToNpu) {
       let aimX = null;
       let aimY = null;
@@ -827,6 +968,8 @@ export class FrigatePersonTracker {
           ? { ...this.pendingHwRestore }
           : null;
 
+      // R7: ALWAYS read live switches afresh when taking ownership (reuse ONLY if an active follow
+      // or pendingHwRestore already owns a complete baseline).
       let swRes = null;
       const hasSmartBefore = this._hasSmartTrackSwitch();
       const ownedComplete = Boolean(
@@ -856,6 +999,8 @@ export class FrigatePersonTracker {
             : (typeof this.ptz.hwSmartTrackPeople === 'boolean' ? this.ptz.hwSmartTrackPeople : null))
         : undefined;
 
+      // Record prior HW switch baseline BEFORE aiming.
+      // Refuse NPU handoff if baseline is unknown — NEVER treat unknown (null) as false!
       const baseAuto =
         typeof ownedBaseline?.autoTrack === 'boolean' ? ownedBaseline.autoTrack : liveAuto;
       const baseSmart = hasSmart
@@ -882,6 +1027,8 @@ export class FrigatePersonTracker {
       const prevHandoffHw = Boolean(prevFollow?.handoffEnabledHw || prevFollow?.handoffActivatingHw);
       const prevOwnedHw = Boolean(prevPausedHw || prevHandoffHw || this.pendingHwRestore);
 
+      // Set follow status immediately so software follow loop never fights the NPU,
+      // while preserving any prior follow's hardware switch rollback ownership.
       const followRef = {
         id: target?.id || null,
         label: target?.label || 'person',
@@ -933,10 +1080,12 @@ export class FrigatePersonTracker {
         throw err;
       }
 
+      // Immediately abort if cancelled or superseded while aiming — NEVER touch hwAutoTrack
       if (gen !== this.followGeneration || !this.follow || this.follow !== followRef) {
         return this.getState();
       }
 
+      // R2 / R6: Verify aim result BEFORE enabling onboard HW tracking
       const aimConfirmed = Boolean(
         aimRes?.ok === true &&
         !aimRes.coalesced &&
@@ -956,88 +1105,97 @@ export class FrigatePersonTracker {
         throw aimErr;
       }
 
-      followRef.handoffActivatingHw = true;
-      const hwPromise = this.ptz.setHwAutoTrack(this._formatHwSwitchArg(enableTarget));
-      followRef.handoffHwPromise = hwPromise;
-      let enableRes = null;
-      let enableErr = null;
-      try {
-        enableRes = await hwPromise;
-        if (!this._isHwWriteVerified(enableRes, enableTarget)) {
-          enableErr = new Error(
-            enableRes?.error || 'Failed to enable hardware tracking switches for NPU handoff'
-          );
-          enableErr.partialFailure = Boolean(enableRes?.partialFailure);
-          enableErr.hwAutoTrack = enableRes?.hwAutoTrack;
-          enableErr.hwSmartTrackPeople = enableRes?.hwSmartTrackPeople;
-        }
-      } catch (err) {
-        enableErr = err;
-      }
-      followRef.handoffActivatingHw = false;
-
-      if (enableErr) {
-        if (this.follow === followRef) {
-          this.follow = null;
-        }
-        const actualAuto =
-          typeof enableErr.hwAutoTrack === 'boolean'
-            ? enableErr.hwAutoTrack
-            : typeof enableRes?.hwAutoTrack === 'boolean'
-              ? enableRes.hwAutoTrack
-              : null;
-        const actualSmart =
-          typeof enableErr.hwSmartTrackPeople === 'boolean'
-            ? enableErr.hwSmartTrackPeople
-            : typeof enableRes?.hwSmartTrackPeople === 'boolean'
-              ? enableRes.hwSmartTrackPeople
-              : null;
-        const opaquePartial = Boolean(
-          (enableErr.partialFailure || enableRes?.partialFailure) &&
-          actualAuto === null &&
-          actualSmart === null
-        );
-        if (!followRef.hwRestorePromise) {
-          followRef.hwRestorePromise = this._restoreHwSwitches(priorHwSwitches, {
-            onlyChanged: true,
-            actualAuto,
-            actualSmart,
-            forceFullIfNoChange: opaquePartial,
-          });
-        }
+      const npuHwOp = this._trackHwOp((async () => {
+        followRef.handoffActivatingHw = true;
+        const hwPromise = this.ptz.setHwAutoTrack(this._formatHwSwitchArg(enableTarget));
+        followRef.handoffHwPromise = hwPromise;
+        let enableRes = null;
+        let enableErr = null;
         try {
-          await followRef.hwRestorePromise;
-          followRef.hwRestored = true;
-        } catch (restoreErr) {
-          enableErr.restoreError = restoreErr.message;
-          enableErr.hwRestorePending = true;
-        }
-        this.broadcast(true);
-        throw enableErr;
-      }
-
-      followRef.pausedHwTrack = false;
-      followRef.handoffEnabledHw = willMutateHw;
-      if (!willMutateHw) {
-        this.pendingHwRestore = null;
-        this.lastHwRestoreError = null;
-      }
-
-      if (gen !== this.followGeneration || !this.follow || this.follow !== followRef) {
-        if (!willMutateHw) {
-          followRef.hwRestored = true;
-        } else if (!followRef.hwRestored && this.follow?.status !== 'npu-handoff') {
-          if (!followRef.hwRestorePromise) {
-            followRef.hwRestorePromise = this._restoreHwSwitches(priorHwSwitches);
+          enableRes = await hwPromise;
+          if (!this._isHwWriteVerified(enableRes, enableTarget)) {
+            enableErr = new Error(
+              enableRes?.error || 'Failed to enable hardware tracking switches for NPU handoff'
+            );
+            enableErr.partialFailure = Boolean(enableRes?.partialFailure);
+            enableErr.hwAutoTrack = enableRes?.hwAutoTrack;
+            enableErr.hwSmartTrackPeople = enableRes?.hwSmartTrackPeople;
           }
-          await followRef.hwRestorePromise;
-          followRef.hwRestored = true;
-          this.broadcast(true);
+        } catch (err) {
+          enableErr = err;
         }
-        return this.getState();
-      }
+        followRef.handoffActivatingHw = false;
 
-      this.broadcast(true);
+        if (enableErr) {
+          if (this.follow === followRef) {
+            this.follow = null;
+          }
+          // R3: Never fall back to stale cached booleans! Unknown (null/undefined) post-write
+          // state MUST be treated as potentially changed and restored back to priorHwSwitches.
+          const actualAuto =
+            typeof enableErr.hwAutoTrack === 'boolean'
+              ? enableErr.hwAutoTrack
+              : typeof enableRes?.hwAutoTrack === 'boolean'
+                ? enableRes.hwAutoTrack
+                : null;
+          const actualSmart =
+            typeof enableErr.hwSmartTrackPeople === 'boolean'
+              ? enableErr.hwSmartTrackPeople
+              : typeof enableRes?.hwSmartTrackPeople === 'boolean'
+                ? enableRes.hwSmartTrackPeople
+                : null;
+          const opaquePartial = Boolean(
+            (enableErr.partialFailure || enableRes?.partialFailure) &&
+            actualAuto === null &&
+            actualSmart === null
+          );
+          if (!followRef.hwRestorePromise) {
+            followRef.hwRestorePromise = this._restoreHwSwitches(priorHwSwitches, {
+              onlyChanged: true,
+              actualAuto,
+              actualSmart,
+              forceFullIfNoChange: opaquePartial,
+            });
+          }
+          try {
+            await followRef.hwRestorePromise;
+            followRef.hwRestored = true;
+          } catch (restoreErr) {
+            enableErr.restoreError = restoreErr.message;
+            enableErr.hwRestorePending = true;
+          }
+          this.broadcast(true);
+          throw enableErr;
+        }
+
+        // Onboard HW switches are now verified enabled (no longer paused from a prior software follow).
+        followRef.pausedHwTrack = false;
+        followRef.handoffEnabledHw = willMutateHw;
+        if (!willMutateHw) {
+          this.pendingHwRestore = null;
+          this.lastHwRestoreError = null;
+        }
+
+        // Re-check generation AFTER setHwAutoTrack(true) settles: if cancelled mid-flight,
+        // immediately await verified restoration back to priorHwSwitches before returning.
+        if (gen !== this.followGeneration || !this.follow || this.follow !== followRef) {
+          if (!willMutateHw) {
+            followRef.hwRestored = true;
+          } else if (!followRef.hwRestored && this.follow?.status !== 'npu-handoff') {
+            if (!followRef.hwRestorePromise) {
+              followRef.hwRestorePromise = this._restoreHwSwitches(priorHwSwitches);
+            }
+            await followRef.hwRestorePromise;
+            followRef.hwRestored = true;
+            this.broadcast(true);
+          }
+          return;
+        }
+
+        this.broadcast(true);
+      })());
+
+      await npuHwOp;
       return this.getState();
     }
 
@@ -1053,6 +1211,8 @@ export class FrigatePersonTracker {
         ? { ...this.pendingHwRestore }
         : null;
 
+    // R7 & R8: Always read live switches afresh so we know live current state and capture
+    // a fresh baseline when taking ownership (reuse ownedBaseline if already owned).
     let swRes = null;
     try {
       swRes = await this.ptz.readTrackSwitches();
@@ -1074,6 +1234,7 @@ export class FrigatePersonTracker {
           : (typeof this.ptz.hwSmartTrackPeople === 'boolean' ? this.ptz.hwSmartTrackPeople : null))
       : undefined;
 
+    // Snapshot exact baseline for known switches only (never coerce null -> false).
     let priorHwSwitches = null;
     if (ownedBaseline) {
       priorHwSwitches = { ...ownedBaseline };
@@ -1092,6 +1253,8 @@ export class FrigatePersonTracker {
       }
     }
 
+    // R8: Pause camera's built-in hardware auto-track while our specific person lock is active,
+    // but NEVER mutate any switch whose baseline is unknown (null).
     const pauseTarget = {};
     if (curAuto === true && typeof priorHwSwitches?.autoTrack === 'boolean') {
       pauseTarget.autoTrack = false;
@@ -1105,115 +1268,131 @@ export class FrigatePersonTracker {
       (this.pendingHwRestore && this._computeRestoreSpec(this.pendingHwRestore, curAuto, curSmart))
     );
 
+    const installFollow = () => {
+      if (target) {
+        this.follow = {
+          id: target.id,
+          label: target.label,
+          sub_label: target.sub_label,
+          lastBox: target.box,
+          lastSeenAt: now,
+          startedAt: now,
+          status: 'locked',
+          lastMoveAt: 0,
+          pausedHwTrack,
+          handoffEnabledHw: false,
+          priorHwSwitches,
+          priorHwAutoTrack: priorHwSwitches ? priorHwSwitches.autoTrack : null,
+          hwRestored: false,
+          generation: gen,
+        };
+        this._stepAutoFollow(true);
+      } else {
+        // User tapped a person before Frigate created a box: aim there and lock onto first person near center
+        this.follow = {
+          id: null,
+          label: 'person',
+          sub_label: null,
+          lastBox: [clamp(x - 0.05, 0, 0.9), clamp(y - 0.1, 0, 0.8), 0.1, 0.2],
+          lastSeenAt: now,
+          startedAt: now,
+          status: 'searching',
+          lastMoveAt: now,
+          pausedHwTrack,
+          handoffEnabledHw: false,
+          priorHwSwitches,
+          priorHwAutoTrack: priorHwSwitches ? priorHwSwitches.autoTrack : null,
+          hwRestored: false,
+          generation: gen,
+        };
+        this.aimAtPoint(x, y, false).catch(() => {});
+      }
+      this.broadcast(true);
+    };
+
     if (Object.keys(pauseTarget).length > 0) {
-      let pauseRes = null;
-      let pauseErr = null;
-      try {
-        pauseRes = await this.ptz.setHwAutoTrack(this._formatHwSwitchArg(pauseTarget));
-        if (!this._isHwWriteVerified(pauseRes, pauseTarget)) {
-          pauseErr = new Error(
-            pauseRes?.error || 'Failed to pause hardware tracking switches for software follow'
-          );
-          pauseErr.partialFailure = Boolean(pauseRes?.partialFailure);
-          pauseErr.hwAutoTrack = pauseRes?.hwAutoTrack;
-          pauseErr.hwSmartTrackPeople = pauseRes?.hwSmartTrackPeople;
-        }
-      } catch (err) {
-        pauseErr = err;
-      }
-
-      if (pauseErr) {
-        const actualAuto =
-          typeof pauseErr.hwAutoTrack === 'boolean'
-            ? pauseErr.hwAutoTrack
-            : typeof pauseRes?.hwAutoTrack === 'boolean'
-              ? pauseRes.hwAutoTrack
-              : null;
-        const actualSmart =
-          typeof pauseErr.hwSmartTrackPeople === 'boolean'
-            ? pauseErr.hwSmartTrackPeople
-            : typeof pauseRes?.hwSmartTrackPeople === 'boolean'
-              ? pauseRes.hwSmartTrackPeople
-              : null;
-        const opaquePartial = Boolean(
-          (pauseErr.partialFailure || pauseRes?.partialFailure) &&
-          actualAuto === null &&
-          actualSmart === null
-        );
+      const hwOp = this._trackHwOp((async () => {
+        let pauseRes = null;
+        let pauseErr = null;
         try {
-          await this._restoreHwSwitches(priorHwSwitches, {
-            onlyChanged: true,
-            actualAuto,
-            actualSmart,
-            forceFullIfNoChange: opaquePartial,
-          });
-        } catch (restoreErr) {
-          pauseErr.restoreError = restoreErr.message;
-          pauseErr.hwRestorePending = true;
+          pauseRes = await this.ptz.setHwAutoTrack(this._formatHwSwitchArg(pauseTarget));
+          if (!this._isHwWriteVerified(pauseRes, pauseTarget)) {
+            pauseErr = new Error(
+              pauseRes?.error || 'Failed to pause hardware tracking switches for software follow'
+            );
+            pauseErr.partialFailure = Boolean(pauseRes?.partialFailure);
+            pauseErr.hwAutoTrack = pauseRes?.hwAutoTrack;
+            pauseErr.hwSmartTrackPeople = pauseRes?.hwSmartTrackPeople;
+          }
+        } catch (err) {
+          pauseErr = err;
         }
-        this.broadcast(true);
-        throw pauseErr;
-      }
 
-      if (
-        (typeof priorHwSwitches?.autoTrack === 'boolean' && priorHwSwitches.autoTrack === true) ||
-        (typeof priorHwSwitches?.smartTrackPeople === 'boolean' && priorHwSwitches.smartTrackPeople === true)
-      ) {
-        pausedHwTrack = true;
-      }
-
-      if (gen !== this.followGeneration) {
-        if (pausedHwTrack && !this.follow && priorHwSwitches) {
-          await this._restoreHwSwitches(priorHwSwitches);
+        if (pauseErr) {
+          // R8 / R3: Do NOT swallow pause failure — restore any changed or unknown switch
+          // back to priorHwSwitches and retain pendingHwRestore until verified restored!
+          const actualAuto =
+            typeof pauseErr.hwAutoTrack === 'boolean'
+              ? pauseErr.hwAutoTrack
+              : typeof pauseRes?.hwAutoTrack === 'boolean'
+                ? pauseRes.hwAutoTrack
+                : null;
+          const actualSmart =
+            typeof pauseErr.hwSmartTrackPeople === 'boolean'
+              ? pauseErr.hwSmartTrackPeople
+              : typeof pauseRes?.hwSmartTrackPeople === 'boolean'
+                ? pauseRes.hwSmartTrackPeople
+                : null;
+          const opaquePartial = Boolean(
+            (pauseErr.partialFailure || pauseRes?.partialFailure) &&
+            actualAuto === null &&
+            actualSmart === null
+          );
+          try {
+            await this._restoreHwSwitches(priorHwSwitches, {
+              onlyChanged: true,
+              actualAuto,
+              actualSmart,
+              forceFullIfNoChange: opaquePartial,
+            });
+          } catch (restoreErr) {
+            pauseErr.restoreError = restoreErr.message;
+            pauseErr.hwRestorePending = true;
+          }
           this.broadcast(true);
+          throw pauseErr;
         }
-        return this.getState();
-      }
+
+        if (
+          (typeof priorHwSwitches?.autoTrack === 'boolean' && priorHwSwitches.autoTrack === true) ||
+          (typeof priorHwSwitches?.smartTrackPeople === 'boolean' && priorHwSwitches.smartTrackPeople === true)
+        ) {
+          pausedHwTrack = true;
+        }
+
+        if (gen !== this.followGeneration) {
+          if (pausedHwTrack && !this.follow && priorHwSwitches) {
+            await this._restoreHwSwitches(priorHwSwitches);
+            this.broadcast(true);
+          }
+          return;
+        }
+
+        // Install follow synchronously in the same continuation as the final generation check
+        installFollow();
+      })());
+      await hwOp;
+      return this.getState();
     }
 
-    if (target) {
-      this.follow = {
-        id: target.id,
-        label: target.label,
-        sub_label: target.sub_label,
-        lastBox: target.box,
-        lastSeenAt: now,
-        startedAt: now,
-        status: 'locked',
-        lastMoveAt: 0,
-        pausedHwTrack,
-        handoffEnabledHw: false,
-        priorHwSwitches,
-        priorHwAutoTrack: priorHwSwitches ? priorHwSwitches.autoTrack : null,
-        hwRestored: false,
-        generation: gen,
-      };
-      this._stepAutoFollow(true);
-    } else {
-      this.follow = {
-        id: null,
-        label: 'person',
-        sub_label: null,
-        lastBox: [clamp(x - 0.05, 0, 0.9), clamp(y - 0.1, 0, 0.8), 0.1, 0.2],
-        lastSeenAt: now,
-        startedAt: now,
-        status: 'searching',
-        lastMoveAt: now,
-        pausedHwTrack,
-        handoffEnabledHw: false,
-        priorHwSwitches,
-        priorHwAutoTrack: priorHwSwitches ? priorHwSwitches.autoTrack : null,
-        hwRestored: false,
-        generation: gen,
-      };
-      this.aimAtPoint(x, y, false).catch(() => {});
+    if (gen !== this.followGeneration) {
+      return this.getState();
     }
-
-    this.broadcast(true);
+    installFollow();
     return this.getState();
   }
 
-  async stopFollow({ restoreHw = true } = {}) {
+  async stopFollow({ restoreHw = true, skipPendingRestore = false } = {}) {
     this.followGeneration++;
     const prev = this.follow;
     this.follow = null;
@@ -1231,7 +1410,9 @@ export class FrigatePersonTracker {
 
     if (prev && !prev.hwRestored) {
       if ((prev.handoffEnabledHw || prev.handoffActivatingHw) && prev.willMutateHw && prev.priorHwSwitches) {
-        prev.hwRestorePromise = this._restoreHwSwitches(prev.priorHwSwitches);
+        // Even on manual joystick override (restoreHw=false), restore pre-handoff switches
+        // so the camera's onboard NPU does not stay enabled against the prior baseline.
+        prev.hwRestorePromise = this._trackHwOp(this._restoreHwSwitches(prev.priorHwSwitches));
         await prev.hwRestorePromise;
         prev.hwRestored = true;
         this.broadcast(true);
@@ -1239,12 +1420,15 @@ export class FrigatePersonTracker {
       }
       if (prev.pausedHwTrack && prev.priorHwSwitches) {
         if (restoreHw) {
-          prev.hwRestorePromise = this._restoreHwSwitches(prev.priorHwSwitches);
+          prev.hwRestorePromise = this._trackHwOp(this._restoreHwSwitches(prev.priorHwSwitches));
           await prev.hwRestorePromise;
           prev.hwRestored = true;
           this.broadcast(true);
           return this.getState();
         }
+        // R6: Manual override (restoreHw=false) cancelled a follow that had paused HW switches
+        // (e.g. during a pending software-follow -> NPU-handoff transition). Retain the paused
+        // switches baseline so a later explicit stopFollow({ restoreHw: true }) restores it.
         const pausedBaseline = {};
         if (prev.priorHwSwitches.autoTrack === true) {
           pausedBaseline.autoTrack = true;
@@ -1262,11 +1446,68 @@ export class FrigatePersonTracker {
       }
     }
 
-    if (this.pendingHwRestore && (restoreHw || !prev)) {
+    // Retry any retained unverified hardware switch restoration from an earlier failure
+    if (!skipPendingRestore && this.pendingHwRestore && (restoreHw || !prev)) {
       await this._restoreHwSwitches(this.pendingHwRestore);
     }
 
     return this.getState();
+  }
+
+  _reconcilePendingHwAfterExplicit(want, outcome, isError) {
+    if (!this.pendingHwRestore) return;
+    const nextPending = { ...this.pendingHwRestore };
+    const autoVerified = isError
+      ? outcome?.hwAutoTrack === want
+      : outcome?.hwAutoTrack === want ||
+        (outcome?.ok !== false && outcome?.partialFailure !== true && outcome?.hwAutoTrack === undefined);
+    const smartVerified = isError
+      ? outcome?.hwSmartTrackPeople === want
+      : outcome?.hwSmartTrackPeople === want ||
+        (outcome?.ok !== false && outcome?.partialFailure !== true && outcome?.hwSmartTrackPeople === undefined);
+    if (autoVerified) delete nextPending.autoTrack;
+    if (smartVerified) delete nextPending.smartTrackPeople;
+    if (Object.keys(nextPending).length === 0) {
+      this.pendingHwRestore = null;
+      this.lastHwRestoreError = null;
+    } else {
+      this.pendingHwRestore = nextPending;
+    }
+  }
+
+  /**
+   * Explicit user-initiated hardware tracking toggle (shared across MQTT, HTTP, and WS).
+   * Reserves an explicit command generation before any await so superseded writes never
+   * overtake newer user intent, cancels any active or pending follow/NPU handoff, waits for
+   * any in-flight hardware pause write and its rollback to settle, issues the explicit write,
+   * and reconciles pendingHwRestore on both success and partial-failure thrown errors.
+   */
+  async setExplicitHwAutoTrack(enabled) {
+    const want = Boolean(enabled);
+    const myGen = ++this._explicitHwGen;
+    await this.stopFollow({ restoreHw: false, skipPendingRestore: true });
+    while (this._pendingHwOps.size > 0) {
+      await Promise.allSettled([...this._pendingHwOps]);
+    }
+    if (myGen !== this._explicitHwGen) {
+      return {
+        ok: false,
+        superseded: true,
+        hwAutoTrack: this.ptz?.hwAutoTrack ?? null,
+        hwSmartTrackPeople: this.ptz?.hwSmartTrackPeople ?? null,
+      };
+    }
+
+    try {
+      const result = await this.ptz.setHwAutoTrack(want);
+      this._reconcilePendingHwAfterExplicit(want, result, false);
+      this.broadcast(true);
+      return result;
+    } catch (err) {
+      this._reconcilePendingHwAfterExplicit(want, err, true);
+      this.broadcast(true);
+      throw err;
+    }
   }
 
   async aimAtPoint(x, y, cancelFollow = true, { isCancelled = null } = {}) {
@@ -1274,7 +1515,7 @@ export class FrigatePersonTracker {
     if (cancelledFn?.()) {
       return { ok: false, cancelled: true, moved: [] };
     }
-    if (cancelFollow && this.follow) {
+    if (cancelFollow) {
       await this.stopFollow({ restoreHw: true });
     }
     if (cancelledFn?.()) {
@@ -1299,12 +1540,15 @@ export class FrigatePersonTracker {
     if (!this.follow || this.follow.status === 'npu-handoff') return;
     const now = Date.now();
 
+    // 1. Find target by exact Frigate ID first
     let target = this.follow.id ? this.objects.get(this.follow.id) : null;
 
+    // 2. If ID changed (common right after a PTZ pan), re-acquire nearest person box
     if (!target) {
       const people = [...this.objects.values()].filter((o) => o.label === 'person');
       if (people.length > 0 && this.follow.lastBox) {
         const [lx, ly, lw, lh] = this.follow.lastBox;
+        // After a PTZ move toward center, bias search toward center + last known position
         const refX = (now - this.follow.lastMoveAt < 2500) ? 0.5 : (lx + lw / 2);
         const refY = (now - this.follow.lastMoveAt < 2500) ? 0.45 : (ly + lh / 2);
         let best = null;
@@ -1337,15 +1581,17 @@ export class FrigatePersonTracker {
     this.follow.lastBox = target.box;
     this.follow.lastSeenAt = now;
 
+    // Rate-limit motor commands so the camera settles before next measurement
     if (!immediate && now - this.follow.lastMoveAt < this._followCooldownMs()) return;
     if (this.ptz.busy) return;
 
     const [bx, by, bw, bh] = target.box;
     const cx = bx + bw / 2;
-    const cy = by + bh * 0.38;
+    const cy = by + bh * 0.38; // upper torso / head framing
     const ex = cx - 0.5;
     const ey = cy - 0.5;
 
+    // Signed 1°-precision delta: right positive (xDeg > 0), up positive (yDeg > 0; screen ey > 0 is down => yDeg < 0)
     const xDeg = Math.abs(ex) > 0.10 ? Math.round(clamp(ex * 75, -40, 40)) : 0;
     const yDeg = Math.abs(ey) > 0.12 ? Math.round(clamp(-ey * 45, -25, 25)) : 0;
     if (xDeg === 0 && yDeg === 0) return;

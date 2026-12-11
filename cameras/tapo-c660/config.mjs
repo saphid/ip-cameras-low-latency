@@ -117,6 +117,40 @@ export function loadTapoCredsFromFrigateConfig(configPath, defaultPort = 8800) {
   return { user: m[1], pass: m[2], host, port };
 }
 
+/**
+ * FRAME_ANCESTORS: extra origins allowed to frame the viewer page (space/comma separated,
+ * plain http(s) origins only). Unset sends no framing header at all (the default).
+ */
+export function parseFrameAncestors(raw) {
+  const accepted = [];
+  const rejected = [];
+  for (const origin of String(raw || '').split(/[\s,]+/).filter(Boolean)) {
+    (/^https?:\/\/[A-Za-z0-9.-]+(:\d+)?$/.test(origin) ? accepted : rejected).push(origin);
+  }
+  return { accepted, rejected };
+}
+
+/** Viewer page CSP for the accepted FRAME_ANCESTORS, or null (no header) when none are set. */
+export function frameAncestorsCsp(accepted) {
+  return accepted && accepted.length ? ["frame-ancestors 'self'", ...accepted].join(' ') : null;
+}
+
+/**
+ * CAMERA_NAME: display name shown on the viewer page. Letters, digits, spaces and . _ - ( ) only,
+ * so it is safe in both HTML text and JS string literals. Returns null when unset or invalid.
+ */
+export function parseCameraName(raw) {
+  const name = String(raw || '').trim();
+  if (!name) return null;
+  return /^[\p{L}\p{N} ._()-]{1,40}$/u.test(name) ? name : null;
+}
+
+/** Replace the page's default camera name with CAMERA_NAME (see parseCameraName for the allowed characters). */
+export function applyCameraName(html, name, defaultName) {
+  const text = Buffer.isBuffer(html) ? html.toString('utf8') : String(html);
+  return name ? text.split(defaultName).join(name) : text;
+}
+
 function parseIntOr(val, fallback) {
   if (val === undefined || val === null || String(val).trim() === '') return fallback;
   const n = parseInt(String(val), 10);
@@ -215,6 +249,12 @@ export function loadConfig(env = process.env, { envFile = null, repoRoot = REPO_
 
   const haUrl = parseOptionalUrl(merged.HA_URL, ['http:', 'https:']);
   const haToken = (merged.HA_TOKEN || '').trim() || null;
+  // Without HA_TOKEN, HA_USER_LABEL opts in to HA's trusted_networks login (short-lived sessions as that user)
+  const haUserLabel = (merged.HA_USER_LABEL || '').trim() || null;
+  const haStreamHold = merged.HA_STREAM_HOLD === '1';
+  const frameAncestors = parseFrameAncestors(merged.FRAME_ANCESTORS);
+  const cameraNameRaw = (merged.CAMERA_NAME || '').trim();
+  const cameraName = parseCameraName(cameraNameRaw);
   const haEntityPrefix = (merged.HA_ENTITY_PREFIX || 'tapo_c660').trim() || 'tapo_c660';
   const ptzPresetName = String(merged.PTZ_PRESET_NAME || 'Overview').trim().slice(0, 64) || 'Overview';
 
@@ -229,7 +269,7 @@ export function loadConfig(env = process.env, { envFile = null, repoRoot = REPO_
   const ptzDaemonArgs = parseDaemonArgs(merged.PTZ_DAEMON_ARGS || '');
   const actuationTz = (merged.ACTUATION_TZ || merged.TZ || 'UTC').trim() || 'UTC';
 
-  return {
+  const out = {
     tapoHost,
     tapoStreamPort: resolvedStreamPort,
     tapoControlPort,
@@ -247,6 +287,11 @@ export function loadConfig(env = process.env, { envFile = null, repoRoot = REPO_
     frigateDetectHeight,
     haUrl,
     haToken,
+    haUserLabel,
+    haStreamHold,
+    frameAncestors,
+    cameraName,
+    cameraNameRejected: Boolean(cameraNameRaw && !cameraName),
     haEntityPrefix,
     ptzPresetName,
     port,
@@ -259,4 +304,8 @@ export function loadConfig(env = process.env, { envFile = null, repoRoot = REPO_
     ptzDaemonArgs,
     actuationTz,
   };
+  // The merged settings (process.env over the .env file) for modules with their own parsers (HA_MQTT_*).
+  // Non-enumerable so the config object never serialises secrets by accident.
+  Object.defineProperty(out, 'env', { value: Object.freeze({ ...merged }), enumerable: false });
+  return out;
 }

@@ -47,6 +47,13 @@ const ZONE_COLORS = {
   zone_3: '#f59e0b',
 };
 
+/** Overlay colour for a Frigate zone: built-in id colours, then the colour ZONES_JSON gives the same id. */
+export function zoneColor(id, zones = DEFAULT_ZONES) {
+  if (ZONE_COLORS[id]) return ZONE_COLORS[id];
+  const z = zones.find((zone) => zone && zone.id === id && typeof zone.color === 'string');
+  return z && /^#[0-9a-fA-F]{3,8}$/.test(z.color) ? z.color : '#a78bfa';
+}
+
 const READ_ENTITIES = Object.freeze([
   'binary_sensor.reolink_video_doorbell_poe_visitor',
   'binary_sensor.reolink_video_doorbell_poe_person',
@@ -741,7 +748,7 @@ export class FrontDoorStateHub {
           parsed.push({
             id,
             name: z.friendly_name || id,
-            color: ZONE_COLORS[id] || '#a78bfa',
+            color: zoneColor(id),
             points: pts,
           });
         }

@@ -19,7 +19,8 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
-import { loadConfig } from './config.mjs';
+import { applyCameraName, frameAncestorsCsp, loadConfig } from './config.mjs';
+import { HomeAssistantMqttBridge, loadMqttBridgeEnv } from './ha_mqtt_bridge.mjs';
 import { HomeAssistantPTZ, FrigatePersonTracker } from './ptz_tracker.mjs';
 import { RawTapoStreamHub } from './raw_stream_hub.mjs';
 import { DirectTapoPTZ } from './direct_tapo_ptz.mjs';
@@ -37,6 +38,12 @@ const GO2RTC_ENABLED = Boolean(cfg.go2rtcHttpUrl);
 const GO2RTC_HTTP_PARSED = GO2RTC_ENABLED ? new URL(cfg.go2rtcHttpUrl) : null;
 const GO2RTC_RTSP_BASE = cfg.go2rtcRtspUrl || null;
 
+// Optional viewer framing (FRAME_ANCESTORS) and display name (CAMERA_NAME); unset = previous behaviour
+const VIEWER_FRAME_CSP = frameAncestorsCsp(cfg.frameAncestors.accepted);
+const DEFAULT_CAMERA_NAME = 'Tapo C660';
+// Optional Home Assistant MQTT bridge (HA_MQTT=1); assigned at startup
+let haBridge = null;
+
 const ALLOWED_STREAMS = new Set(['tapo_c660_4k', 'tapo_c660_4k_h264', 'tapo_c660_720p']);
 const RAW_ALLOWED_STREAMS = new Set(['4k', '720p']);
 const BOUNDARY = Buffer.from('----device-stream-boundary--');
@@ -51,6 +58,9 @@ const WS_STALL_CHECK_INTERVAL_MS = 1000;
 const MANUAL_MOVE_DEADMAN_MS = 1500;
 const MANUAL_STOP_MAX_ATTEMPTS = 2;
 const MANUAL_STOP_RETRY_DELAY_MS = 200;
+// go2rtc publisher reconnect back-off: 1.5 s, x1.6 per failure, capped at 15 s
+export const RECONNECT_MIN_MS = 1500;
+export const RECONNECT_MAX_MS = 15_000;
 
 export function normalizeOrigin(raw) {
   if (!raw || typeof raw !== 'string') return null;
@@ -211,7 +221,7 @@ async function getGo2rtcConsumerCount(name) {
   }
 }
 
-class TapoPublisher {
+export class TapoPublisher {
   constructor(streamName, resolution, videoCodec, extraVideoArgs = ['-c:v', 'copy']) {
     this.streamName = streamName;
     this.resolution = resolution; // 'HD' | 'VGA'
@@ -220,10 +230,13 @@ class TapoPublisher {
     this.refCount = 0;
     this.idleTimer = null;
     this.running = false;
+    this.producerReady = false; // go2rtc reports this stream's RTSP producer as active
     this.stopping = false;
     this.ff = null;
     this.sock = null;
     this.reconnectTimer = null;
+    this.reconnectDelayMs = RECONNECT_MIN_MS;
+    this.readyTimer = null;
     this.startPromise = null;
     this.lastError = null;
   }
@@ -249,7 +262,9 @@ class TapoPublisher {
     this.idleTimer = setTimeout(async () => {
       this.idleTimer = null;
       if (this.refCount > 0) return;
+      // WebRTC closes the signaling WS after ICE connects, so ask go2rtc for its real consumer count
       const consumers = await getGo2rtcConsumerCount(this.streamName);
+      if (this.refCount > 0) return;
       if (consumers > 0) {
         this._scheduleIdleCheck();
         return;
@@ -262,6 +277,7 @@ class TapoPublisher {
   async ensureStarted() {
     if (!GO2RTC_ENABLED || !GO2RTC_RTSP_BASE) return false;
     if (this.running && await isRtspProducerActive(this.streamName)) {
+      this.producerReady = true;
       return true;
     }
     if (!this.startPromise) {
@@ -281,14 +297,44 @@ class TapoPublisher {
     const deadline = Date.now() + 8000;
     while (Date.now() < deadline && this.running) {
       if (await isRtspProducerActive(this.streamName)) {
+        this.producerReady = true;
         return true;
       }
       await new Promise((r) => setTimeout(r, 50));
     }
-    return await isRtspProducerActive(this.streamName);
+    const active = await isRtspProducerActive(this.streamName);
+    this.producerReady = active;
+    return active;
+  }
+
+  /** Camera stream connected: reset the reconnect back-off and re-check go2rtc readiness shortly after. */
+  _onConnected(readyDelayMs = 500) {
+    this.reconnectDelayMs = RECONNECT_MIN_MS;
+    if (this.readyTimer) clearTimeout(this.readyTimer);
+    this.readyTimer = setTimeout(() => {
+      this.readyTimer = null;
+      this.refreshProducerReady().then(() => haBridge?.publishState()).catch(() => {});
+    }, readyDelayMs);
+    this.readyTimer.unref?.();
+  }
+
+  /** Re-check go2rtc for an active producer (false while stopped or between reconnects). */
+  async refreshProducerReady() {
+    if (!this.running || this.stopping || !this.ff) {
+      this.producerReady = false;
+      return false;
+    }
+    const active = await isRtspProducerActive(this.streamName).catch(() => false);
+    this.producerReady = Boolean(active && this.running && !this.stopping && this.ff);
+    return this.producerReady;
   }
 
   _cleanupPipeline() {
+    this.producerReady = false;
+    if (this.readyTimer) {
+      clearTimeout(this.readyTimer);
+      this.readyTimer = null;
+    }
     if (this.sock) {
       try { this.sock.destroy(); } catch {}
       this.sock = null;
@@ -313,6 +359,9 @@ class TapoPublisher {
       return;
     }
     if (this.reconnectTimer) return;
+    // Exponential back-off (reset on a successful connect) so a camera that keeps refusing is not hammered
+    const delay = this.reconnectDelayMs;
+    this.reconnectDelayMs = Math.min(RECONNECT_MAX_MS, Math.round(this.reconnectDelayMs * 1.6));
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       if (!this.stopping && this.refCount > 0) {
@@ -321,7 +370,7 @@ class TapoPublisher {
       } else {
         this.running = false;
       }
-    }, 1500);
+    }, delay);
   }
 
   _spawnPipeline() {
@@ -375,6 +424,7 @@ class TapoPublisher {
     ff.on('exit', (code, sig) => {
       if (this.ff === ff) {
         this.ff = null;
+        this.producerReady = false;
         if (this.sock) { try { this.sock.destroy(); } catch {} this.sock = null; }
         if (!this.stopping) {
           console.warn(`[${this.streamName}] ffmpeg exited (code=${code} sig=${sig})`);
@@ -464,6 +514,7 @@ class TapoPublisher {
           headerParsed = true;
           this.lastError = null;
           console.log(`[${this.streamName}] connected to Tapo C660 (${this.resolution}/${this.videoCodec})`);
+          this._onConnected();
         }
 
         while (true) {
@@ -594,10 +645,11 @@ const rawHub = new RawTapoStreamHub({
   pass: cfg.tapoStreamPass,
 });
 
-const haPtz = (cfg.haUrl && cfg.haToken)
+const haPtz = (cfg.haUrl && (cfg.haToken || cfg.haUserLabel))
   ? new HomeAssistantPTZ({
       url: cfg.haUrl,
       token: cfg.haToken,
+      userLabel: cfg.haUserLabel,
       entityPrefix: cfg.haEntityPrefix,
     })
   : null;
@@ -711,11 +763,66 @@ const presetControl = createPresetControl({
   presetName: cfg.ptzPresetName,
 });
 
+/**
+ * HA live-stream hold (HA_STREAM_HOLD=1, or the bridge's switch): keeps the 720p go2rtc publisher running
+ * with no viewer open, so a Home Assistant camera that reads that go2rtc stream always has a feed.
+ * Needs go2rtc (GO2RTC_HTTP_URL); without it enabling is refused.
+ */
+const haStreamState = {
+  enabled: false,
+  holdingRef: false,
+  probeTimer: null,
+};
+
+function stopHaStreamProbeTimer() {
+  if (haStreamState.probeTimer) {
+    clearInterval(haStreamState.probeTimer);
+    haStreamState.probeTimer = null;
+  }
+}
+
+export async function setHaStreamEnabled(want, { pub = publishers.tapo_c660_720p, go2rtcEnabled = GO2RTC_ENABLED, probeMs = 5000 } = {}) {
+  const next = Boolean(want) && go2rtcEnabled;
+  haStreamState.enabled = next;
+  if (next && !haStreamState.holdingRef) {
+    haStreamState.holdingRef = true;
+    // Start without blocking; the publisher reconnects by itself while it holds a reference
+    pub.acquire()
+      .then(() => pub.refreshProducerReady())
+      .then(() => haBridge?.publishState())
+      .catch(() => {});
+    stopHaStreamProbeTimer();
+    haStreamState.probeTimer = setInterval(() => {
+      if (!haStreamState.enabled) {
+        stopHaStreamProbeTimer();
+        return;
+      }
+      pub.refreshProducerReady().then(() => haBridge?.publishState()).catch(() => {});
+    }, probeMs);
+    haStreamState.probeTimer.unref?.();
+  } else if (!next && haStreamState.holdingRef) {
+    haStreamState.holdingRef = false;
+    stopHaStreamProbeTimer();
+    pub.release();
+  }
+  return haStreamState.enabled;
+}
+
+export function getHaStreamEnabled() {
+  return haStreamState.enabled;
+}
+
+export function getHaStreamRunning() {
+  return Boolean(publishers.tapo_c660_720p?.producerReady);
+}
+
 function getFeatures() {
   return {
     go2rtc: GO2RTC_ENABLED,
     frigate: tracker.frigateEnabled,
     homeAssistant: haPtz !== null,
+    haMqtt: haBridge !== null,
+    haStreamHold: haStreamState.enabled,
     ptzDirect: Boolean(cfg.tapoHost || cfg.ptzDaemonArgs.includes('--mock')),
   };
 }
@@ -858,8 +965,12 @@ const server = http.createServer(async (req, res) => {
 
   if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html')) {
     try {
-      const html = fs.readFileSync(indexHtmlPath);
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
+      const html = applyCameraName(fs.readFileSync(indexHtmlPath), cfg.cameraName, DEFAULT_CAMERA_NAME);
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-cache',
+        ...(VIEWER_FRAME_CSP ? { 'Content-Security-Policy': VIEWER_FRAME_CSP } : {}),
+      });
       res.end(html);
     } catch {
       res.writeHead(500);
@@ -911,6 +1022,8 @@ const server = http.createServer(async (req, res) => {
       rawStreams: rawHub.getStatus(),
       ptz: getRedactedPtzStatus(),
       tracker: tracker.getState(),
+      haBridge: haBridge ? haBridge.getStatus() : null,
+      haStream: { enabled: getHaStreamEnabled(), running: getHaStreamRunning() },
     });
     return;
   }
@@ -978,6 +1091,7 @@ const server = http.createServer(async (req, res) => {
         isCancelled: () => clientGone || res.destroyed || moveGen !== serverMotorControl.gen,
       });
       tracker.broadcast();
+      haBridge?.publishState();
       if (!clientGone && !res.destroyed && !res.headersSent) {
         sendJson(res, result?.cancelled ? 409 : 200, result);
       }
@@ -997,6 +1111,7 @@ const server = http.createServer(async (req, res) => {
       serverMotorControl.gen++;
       clearMotorDeadmanTimer(serverMotorControl);
       const result = await confirmManualStop(serverMotorControl, ptz, 'http-stop');
+      haBridge?.publishState();
       sendJson(res, 200, { ...result, ok: result?.ok === true });
     } catch (err) {
       const code = err.message === 'Invalid JSON' ? 400 : err.message === 'Body too large' ? 413 : 500;
@@ -1097,11 +1212,9 @@ const server = http.createServer(async (req, res) => {
     if (!guardMutationRequest(req, res)) return;
     try {
       const body = await readJsonBody(req);
-      if (body.enabled && tracker.follow) {
-        await tracker.stopFollow({ restoreHw: false });
-      }
-      const result = await ptz.setHwAutoTrack(!!body.enabled);
-      tracker.broadcast(true);
+      // Cancels any follow/NPU handoff and orders explicit writes (a newer toggle always wins)
+      const result = await tracker.setExplicitHwAutoTrack(!!body.enabled);
+      haBridge?.publishState();
       sendJson(res, 200, { ok: true, ...result });
     } catch (err) {
       const code = err.message === 'Invalid JSON' ? 400 : err.message === 'Body too large' ? 413 : 500;
@@ -1420,6 +1533,7 @@ export function attachControlChannel(
     motorControl = serverMotorControl,
     deadmanMs = MANUAL_MOVE_DEADMAN_MS,
     stopRetryDelayMs = MANUAL_STOP_RETRY_DELAY_MS,
+    haBridge: bridgeInst = haBridge,
   } = {}
 ) {
   const { ws } = client;
@@ -1533,6 +1647,7 @@ export function attachControlChannel(
           });
         }
         trackerInst.broadcast?.();
+        bridgeInst?.publishState();
       } catch (err) {
         if (!closed && client.ws.isOpen) {
           sendWsJson(client, {
@@ -1588,11 +1703,17 @@ export function attachControlChannel(
         const state = await trackerInst.stopFollow({ restoreHw: true });
         sendWsJson(client, { type: 'cmd_ack', cmd: 'stop', reqId, ok: true, state });
       } else if (msg.type === 'hw_autotrack') {
-        if (msg.enabled && trackerInst.follow) {
-          await trackerInst.stopFollow({ restoreHw: false });
+        let result;
+        if (typeof trackerInst.setExplicitHwAutoTrack === 'function') {
+          result = await trackerInst.setExplicitHwAutoTrack(!!msg.enabled);
+        } else {
+          if (msg.enabled && trackerInst.follow) {
+            await trackerInst.stopFollow({ restoreHw: false });
+          }
+          result = await ptzInst.setHwAutoTrack(!!msg.enabled);
+          trackerInst.broadcast?.(true);
         }
-        const result = await ptzInst.setHwAutoTrack(!!msg.enabled);
-        trackerInst.broadcast?.(true);
+        bridgeInst?.publishState();
         sendWsJson(client, { ...result, type: 'cmd_ack', cmd: 'hw_autotrack', reqId, ok: result?.ok !== false });
       } else if (msg.type === 'manual_move') {
         if (!isPtzStopSupported(ptzInst)) {
@@ -1715,6 +1836,7 @@ export function attachControlChannel(
         mc.gen++;
         clearMotorDeadmanTimer(mc);
         const result = await confirmManualStop(mc, ptzInst, 'stop_move', { retryDelayMs: stopRetryDelayMs });
+        bridgeInst?.publishState();
         if (!closed && client.ws.isOpen) {
           sendWsJson(client, { ...result, type: 'cmd_ack', cmd: 'stop_move', reqId, ok: result?.ok === true });
         }
@@ -1956,6 +2078,15 @@ let shuttingDown = false;
 async function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
+  if (haBridge) {
+    try { haBridge.stop(); } catch {}
+  }
+  if (haStreamState.holdingRef) {
+    haStreamState.enabled = false;
+    haStreamState.holdingRef = false;
+    stopHaStreamProbeTimer();
+    publishers.tapo_c660_720p.release();
+  }
   for (const ws of activeWsClients) {
     try { ws.close(1001, 'server shutdown'); } catch {}
   }
@@ -1990,6 +2121,54 @@ async function shutdown() {
 const isDirectRun = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isDirectRun) {
   tracker.start();
+  if (cfg.frameAncestors.rejected.length) {
+    console.warn(`[viewer] FRAME_ANCESTORS ignored invalid entries: ${cfg.frameAncestors.rejected.join(' ')}`);
+  }
+  if (cfg.cameraNameRejected) {
+    console.warn('[viewer] CAMERA_NAME ignored (letters, digits, spaces and . _ - ( ) only, up to 40 characters)');
+  }
+  if (cfg.haStreamHold) {
+    if (GO2RTC_ENABLED) setHaStreamEnabled(true).catch(() => {});
+    else console.warn('[ha-stream] HA_STREAM_HOLD=1 ignored: set GO2RTC_HTTP_URL to publish into go2rtc');
+  }
+  let mqttEnv = null;
+  try {
+    mqttEnv = loadMqttBridgeEnv(cfg.env); // process.env over the optional .env file, like every other setting
+  } catch (err) {
+    console.warn(`[ha-mqtt] bridge disabled: ${err.message}`);
+  }
+  if (mqttEnv) {
+    try {
+      haBridge = new HomeAssistantMqttBridge({
+        configPath: mqttEnv.broker ? null : mqttEnv.frigateConfigPath,
+        mqttConfig: mqttEnv.broker,
+        passwordCmd: mqttEnv.broker?.passwordCmd || null,
+        prefix: mqttEnv.prefix,
+        discoveryPrefix: mqttEnv.discoveryPrefix,
+        deviceName: mqttEnv.deviceName,
+        viewerUrl: mqttEnv.viewerUrl,
+        ptz,
+        tracker,
+        motorControl: serverMotorControl,
+        confirmStop: (reason) => {
+          clearMotorDeadmanTimer(serverMotorControl);
+          return confirmManualStop(serverMotorControl, ptz, reason);
+        },
+        getPtzStatus: getRedactedPtzStatus,
+        getViewerCount: () => activeWsClients.size,
+        getHaStreamEnabled,
+        setHaStreamEnabled: (want) => {
+          if (want && !GO2RTC_ENABLED) console.warn('[ha-stream] switch ignored: GO2RTC_HTTP_URL is not set');
+          return setHaStreamEnabled(want);
+        },
+        getHaStreamRunning,
+      });
+      haBridge.start();
+    } catch (err) {
+      haBridge = null;
+      console.warn(`[ha-mqtt] bridge disabled: ${err.message}`);
+    }
+  }
   process.on('SIGTERM', shutdown);
   process.on('SIGINT', shutdown);
 
@@ -2000,7 +2179,8 @@ if (isDirectRun) {
     const feat = getFeatures();
     console.log(
       `Tapo C660 viewer listening on http://${BIND_HOST}:${actualPort} ` +
-      `(standalone WebCodecs + direct PTZ; go2rtc=${feat.go2rtc}, frigate=${feat.frigate}, ha=${feat.homeAssistant})`
+      `(standalone WebCodecs + direct PTZ; go2rtc=${feat.go2rtc}, frigate=${feat.frigate}, ha=${feat.homeAssistant}, ` +
+      `haMqtt=${feat.haMqtt}, haStreamHold=${feat.haStreamHold})`
     );
   });
 }
