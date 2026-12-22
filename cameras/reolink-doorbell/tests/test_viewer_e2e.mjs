@@ -669,6 +669,38 @@ async function main() {
     console.log(`  [PASS] R11: Real fMP4 MSE playback verified (${stMse.width}x${stMse.height}, framesPresented=${stMse.framesPresented})`);
     await msePage.close();
 
+    // R12: A page that keeps the viewer hidden can show it with video already playing, and a visible
+    // viewer draws each picture once instead of on every screen refresh.
+    const parentSrv = http.createServer((_req, res) => res.writeHead(200, { 'Content-Type': 'text/html' }).end(
+      `<body style="margin:0"><iframe id="cam" src="${baseUrl}/?bare=1" style="border:0;width:640px;height:480px;visibility:hidden"></iframe>
+      <script>window.states=[];addEventListener('message',(e)=>{if(e.data?.type==='viewer:state')states.push(e.data.live)});</script>`));
+    await new Promise((r) => parentSrv.listen(0, '127.0.0.1', r));
+    try {
+      const wallPage = await context.newPage();
+      wallPage.on('pageerror', (e) => pageErrors.push(e.message || String(e)));
+      await wallPage.addInitScript(() => {
+        window.draws = 0;
+        const { drawImage } = CanvasRenderingContext2D.prototype;
+        CanvasRenderingContext2D.prototype.drawImage = function (...args) { window.draws++; return drawImage.apply(this, args); };
+      });
+      await wallPage.goto(`http://localhost:${parentSrv.address().port}/`, { waitUntil: 'domcontentloaded' });
+      await wallPage.waitForFunction(() => window.states.at(-1) === true, null, { timeout: 10_000 });
+      const cam = wallPage.frames().find((f) => f.url().startsWith(baseUrl));
+      const read = () => cam.evaluate(() => ({ ...window.__viewerState(), draws: window.draws }));
+      const hidden1 = await read(); await sleep(1200); const hidden2 = await read();
+      assert(hidden2.framesDecoded > hidden1.framesDecoded, 'R12: a hidden viewer keeps decoding');
+      assert.equal(hidden2.draws, hidden1.draws, 'R12: a hidden viewer draws nothing');
+      assert.equal(await wallPage.evaluate(() => window.states.at(-1)), true, 'R12: a hidden viewer that is playing stays live');
+      await wallPage.evaluate(() => { window.states.length = 0; document.getElementById('cam').style.visibility = 'visible'; });
+      await cam.waitForFunction((n) => window.__viewerState().framesPresented > n, hidden2.framesPresented, { timeout: 2000 });
+      const shown1 = await read(); await sleep(1200); const shown2 = await read();
+      assert(shown2.framesPresented > shown1.framesPresented, 'R12: a shown viewer keeps presenting');
+      assert(shown2.draws - shown1.draws <= 2 * (shown2.framesPresented - shown1.framesPresented) + 2, `R12: one draw per picture (${shown2.draws - shown1.draws} draws for ${shown2.framesPresented - shown1.framesPresented})`);
+      assert(!(await wallPage.evaluate(() => window.states)).includes(false), 'R12: showing it never reports a gap');
+      console.log(`  [PASS] R12: hidden viewer stays live without drawing; shown, it draws once per picture (${shown2.framesPresented - shown1.framesPresented} pictures, ${shown2.draws - shown1.draws} draws)`);
+      await wallPage.close();
+    } finally { parentSrv.close(); }
+
     assert.equal(pageErrors.length, 0, `pageerrors: ${pageErrors.join('; ')}`);
     assert.equal(consoleErrors.length, 0, `console errors: ${consoleErrors.join('; ')}`);
     await context.close();

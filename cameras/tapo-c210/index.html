@@ -816,6 +816,7 @@
     let pendingFrame = null;
     let pendingFrameSubmittedAt = 0;
     let hasStoredFrame = false;
+    let drawnView = '';
     let framesDecoded = 0;
     let framesPresented = 0;
     let lastPresentedAt = 0;
@@ -1403,6 +1404,7 @@
       if (displayCanvas.width !== targetW || displayCanvas.height !== targetH) {
         displayCanvas.width = targetW;
         displayCanvas.height = targetH;
+        drawnView = '';
       }
     }
 
@@ -1948,6 +1950,7 @@
           setOfflineNotice(false);
         }
       }
+      if (wasStale || framesPresented === 1) postViewerState();
     }
 
     function stopStalenessWatchdog() {
@@ -2096,6 +2099,7 @@
               pendingFrame = frame;
               pendingFrameSubmittedAt = submitAt || 0;
               framesDecoded++;
+              noteUnseenFrame();
               const now = performance.now();
               frameTimes.push(now);
               while (frameTimes.length > 2 && frameTimes[0] < now - 2000) {
@@ -2684,45 +2688,82 @@
     });
 
     /* ===================== 60 FPS RENDER + MICRO-PAN + BOXES LOOP ===================== */
-    let lastRafMs = performance.now();
     let lastEdgePtzMs = 0;
     let lastHudUpdateMs = 0;
+
+    let lastRafMs = performance.now();
+    const UNSEEN_AFTER_MS = 500;
+
+    // Moves the newest decoded frame into frameStore. The VideoFrame is always closed.
+    function takeNewestFrame() {
+      let fresh = false;
+      if (pendingFrame) {
+        const f = pendingFrame;
+        pendingFrame = null;
+        const submittedAt = pendingFrameSubmittedAt;
+        pendingFrameSubmittedAt = 0;
+        try {
+          const fw = f.displayWidth || f.codedWidth || sourceWidth;
+          const fh = f.displayHeight || f.codedHeight || sourceHeight;
+          if (fw > 0 && fh > 0) {
+            if (frameStore.width !== fw || frameStore.height !== fh) {
+              frameStore.width = fw;
+              frameStore.height = fh;
+              sourceWidth = fw;
+              sourceHeight = fh;
+              resLabel.textContent = `${fw}×${fh}`;
+              layoutViewport();
+            }
+            frameStoreCtx.drawImage(f, 0, 0, fw, fh);
+            hasStoredFrame = true;
+            fresh = true;
+            if (submittedAt > 0) {
+              const decMs = performance.now() - submittedAt;
+              if (decMs >= 0 && decMs < 5000) lastDecodePresentMs = Math.round(decMs);
+            }
+          }
+        } catch {} finally {
+          try { f.close(); } catch {}
+        }
+      }
+      return fresh;
+    }
+
+    // Draws only when the picture or the view of it changed. Repainting an unchanged picture on every
+    // screen refresh kept small GPUs too busy to keep up with several cameras.
+    function drawStoredFrame(fresh) {
+      if (!hasStoredFrame || !displayCanvas.classList.contains('visible') || displayCanvas.width <= 0) return;
+      const crop = getCropRect();
+      const view = `${displayCanvas.width}x${displayCanvas.height} ${crop.x} ${crop.y} ${crop.w} ${crop.h}`;
+      if (!fresh && view === drawnView) return;
+      try {
+        displayCtx.drawImage(frameStore, crop.x * frameStore.width, crop.y * frameStore.height, crop.w * frameStore.width, crop.h * frameStore.height, 0, 0, displayCanvas.width, displayCanvas.height);
+        drawnView = view;
+        if (fresh) markFramePresented();
+      } catch {}
+    }
+
+    // Browsers pause animation frames in an embedded page that its parent keeps hidden, while the stream
+    // plays on. The newest frame then waits in pendingFrame, so showing the page draws it on the next tick.
+    // Drawing here as well would only stall the GPU for a picture nobody sees; blank the old one instead.
+    let playingUnseen = false;
+    function noteUnseenFrame() {
+      if (performance.now() - lastRafMs < UNSEEN_AFTER_MS) return;
+      lastPresentedAt = Date.now();
+      if (playingUnseen) return;
+      playingUnseen = true;
+      hasStoredFrame = false;
+      displayCtx.fillRect(0, 0, displayCanvas.width, displayCanvas.height);
+      postViewerState();
+    }
 
     function rafTick(now) {
       try {
         const dt = Math.min(0.1, Math.max(0.001, (now - lastRafMs) / 1000));
         lastRafMs = now;
+        playingUnseen = false;
 
-        let framePresentedThisTick = false;
-        if (pendingFrame) {
-          const f = pendingFrame;
-          pendingFrame = null;
-          const submittedAt = pendingFrameSubmittedAt;
-          pendingFrameSubmittedAt = 0;
-          try {
-            const fw = f.displayWidth || f.codedWidth || sourceWidth;
-            const fh = f.displayHeight || f.codedHeight || sourceHeight;
-            if (fw > 0 && fh > 0) {
-              if (frameStore.width !== fw || frameStore.height !== fh) {
-                frameStore.width = fw;
-                frameStore.height = fh;
-                sourceWidth = fw;
-                sourceHeight = fh;
-                resLabel.textContent = `${fw}×${fh}`;
-                layoutViewport();
-              }
-              frameStoreCtx.drawImage(f, 0, 0, fw, fh);
-              hasStoredFrame = true;
-              framePresentedThisTick = true;
-              if (submittedAt > 0) {
-                const decMs = performance.now() - submittedAt;
-                if (decMs >= 0 && decMs < 5000) lastDecodePresentMs = Math.round(decMs);
-              }
-            }
-          } catch {} finally {
-            try { f.close(); } catch {}
-          }
-        }
+        const fresh = takeNewestFrame();
 
         if (zoom > 1.001) {
           const mp = maxPanForZoom(zoom);
@@ -2757,17 +2798,7 @@
           if (showZones) renderZoneOverlay();
         }
 
-        if (hasStoredFrame && displayCanvas.classList.contains('visible') && displayCanvas.width > 0) {
-          try {
-            const crop = getCropRect();
-            const sx = crop.x * frameStore.width;
-            const sy = crop.y * frameStore.height;
-            const sw = crop.w * frameStore.width;
-            const sh = crop.h * frameStore.height;
-            displayCtx.drawImage(frameStore, sx, sy, sw, sh, 0, 0, displayCanvas.width, displayCanvas.height);
-            if (framePresentedThisTick) markFramePresented();
-          } catch {}
-        }
+        drawStoredFrame(fresh);
 
         stepSmoothedBoxes(dt);
         audioEngine.sampleOutput();
@@ -3409,7 +3440,7 @@
         type: 'viewer:state',
         bare: isBare(),
         muted: !wantUnmuted || !(parseFloat(volSlider.value) > 0),
-        live: framesPresented > 0 && !isStale && !pausedByVisibility && !document.hidden,
+        live: (framesPresented > 0 || playingUnseen) && !isStale && !pausedByVisibility && !document.hidden,
         hasAudio: viewerHasAudio(),
         audioBlocked: parentAudioBlocked,
       };
