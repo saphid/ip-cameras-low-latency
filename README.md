@@ -193,6 +193,7 @@ addEventListener('message', (e) => {
 
 - The viewer accepts messages only from `window.parent` and ignores unknown types and non-boolean values. Every `viewer:set` (even one with no fields) gets a `viewer:state` reply.
 - It posts `viewer:state` to the parent (target `'*'`; the message holds no secrets) on load, on every change and when the stream goes live or drops: `live` means frames are arriving, `hasAudio` that the stream carries audio.
+- To show a camera instantly, load its frame ahead of time with `visibility: hidden` and make it visible when it is wanted. The browser pauses drawing in a hidden cross-site frame, but the stream plays on, `live` stays true, and the newest picture is drawn on the next tick after the frame is shown. Use a small stream (`stream=ext`, `720p` or `sd`) for frames kept ready like this.
 - If the browser's autoplay rules refuse an unmute (no user gesture yet; in Chrome, `allow="autoplay"` on the iframe lets a gesture on the parent page count), the viewer stays muted and reports `muted: true, audioBlocked: true`. The next `muted: false` or a tap on the tile retries.
 
 ### Home Assistant Integration (Tapo C660, opt-in)
