@@ -799,6 +799,7 @@ class RawFlvStream {
       this.reconnectDelayMs = 800;
 
       let buf = Buffer.alloc(0);
+      let used = 0;
       let hdrParsed = false;
 
       res.on('data', (chunk) => {
@@ -806,10 +807,20 @@ class RawFlvStream {
           res.destroy();
           return;
         }
-        buf = buf.length === 0 ? Buffer.from(chunk) : Buffer.concat([buf, chunk]);
+        if (used === 0) {
+          buf = chunk;
+        } else {
+          if (used + chunk.length > buf.length) {
+            const next = Buffer.allocUnsafe(Math.max(used + chunk.length, used * 2));
+            buf.copy(next, 0, 0, used);
+            buf = next;
+          }
+          chunk.copy(buf, used);
+        }
+        used += chunk.length;
 
         if (!hdrParsed) {
-          if (buf.length < 13) return;
+          if (used < 13) return;
           if (buf[0] !== 0x46 || buf[1] !== 0x4c || buf[2] !== 0x56) {
             this.lastError = 'invalid FLV header magic';
             res.destroy();
@@ -821,12 +832,13 @@ class RawFlvStream {
             res.destroy();
             return;
           }
-          if (buf.length < dataOffset + 4) return;
+          if (used < dataOffset + 4) return;
           buf = buf.subarray(dataOffset + 4);
+          used -= dataOffset + 4;
           hdrParsed = true;
         }
 
-        while (buf.length >= 11) {
+        while (used >= 11) {
           const tagType = buf[0] & 0x1f;
           const dataSize = (buf[1] << 16) | (buf[2] << 8) | buf[3];
           if (dataSize > MAX_FLV_TAG_BYTES) {
@@ -836,11 +848,12 @@ class RawFlvStream {
             return;
           }
           const totalTagBytes = 11 + dataSize + 4;
-          if (buf.length < totalTagBytes) break;
+          if (used < totalTagBytes) break;
 
           const tsMs = ((buf[7] << 24) | (buf[4] << 16) | (buf[5] << 8) | buf[6]) >>> 0;
           const payload = buf.subarray(11, 11 + dataSize);
-          buf = totalTagBytes >= buf.length ? Buffer.alloc(0) : buf.subarray(totalTagBytes);
+          used -= totalTagBytes;
+          buf = used ? buf.subarray(totalTagBytes) : Buffer.alloc(0);
 
           const tStart = performance.now();
           if (tagType === 9) {
@@ -850,7 +863,8 @@ class RawFlvStream {
           }
         }
 
-        if (buf.length > MAX_INCOMING_BUF_BYTES) {
+        if (used > MAX_INCOMING_BUF_BYTES) {
+          used = 0;
           buf = Buffer.alloc(0);
           this.corruptTagsDropped++;
         }

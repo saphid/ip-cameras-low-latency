@@ -13,12 +13,14 @@
  */
 
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { performance } from 'node:perf_hooks';
+import { mock } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -405,10 +407,39 @@ async function runUnitTests() {
   console.log('  [PASS] SPS/avcC, AAC-LC, 32-bit wrap, R5 fail-closed creds, R9 bounded BitReader');
 }
 
+function testFragmentedFlv(flv, tags) {
+  const req = Object.assign(new EventEmitter(), { setNoDelay() {}, setTimeout() {}, end() {}, destroy() {} });
+  const res = Object.assign(new EventEmitter(), { statusCode: 200 });
+  const request = mock.method(http, 'request', () => req);
+  const hub = new RawReolinkFlvHub({ host: '127.0.0.1', user: '', pass: '' });
+  const packets = [];
+  try {
+    hub.subscribe('main', (pkt, meta) => {
+      if (meta.type === 'video' || meta.type === 'audio') packets.push(pkt);
+    });
+    req.emit('response', res);
+    for (let i = 0; i < 13; i++) res.emit('data', flv.subarray(i, i + 1));
+    for (let i = 13; i < flv.length; i += 257) res.emit('data', flv.subarray(i, i + 257));
+
+    const media = tags.filter(t => (t.tagType === 8 || t.tagType === 9) && t.payload[1] === 1);
+    assert.equal(packets.length, media.length);
+    for (const [i, { tagType, payload }] of media.entries()) {
+      const video = tagType === 9;
+      assert.equal(packets[i][0], video ? 2 : 3);
+      assert.deepEqual(packets[i].subarray(video ? 18 : 12), payload.subarray(video ? 5 : 2));
+    }
+    assert.equal(hub.getStatus().main.corruptTagsDropped, 0);
+  } finally {
+    request.mock.restore();
+    hub.stopAll();
+  }
+}
+
 async function runFlvHubIntegration() {
   console.log('\n=== 2. Integration Tests: RawReolinkFlvHub (Warm Catch-Up, Corrupt Drop, R1 Immediate Zero-Idle) ===');
   const flvBuf = generateTestFlvBuffer();
   const tags = parseFlvTags(flvBuf);
+  testFragmentedFlv(flvBuf, tags);
   const mockSrv = await startMockFlvServer(tags, { injectCorruptAfter: 4 });
   // Default idleShutdownMs = 0 (R1: immediate teardown on last unsubscribe!)
   const hub = new RawReolinkFlvHub({
