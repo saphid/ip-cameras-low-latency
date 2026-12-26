@@ -9,10 +9,26 @@
 
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { mock } from 'node:test';
+import { setImmediate } from 'node:timers/promises';
 import { DirectOnvifPTZ } from '../direct_onvif_ptz.mjs';
 import { FrigatePersonTracker } from '../ptz_tracker.mjs';
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+
+// Let loopback requests finish between ticks so a refresh can schedule its next read.
+async function advance(ptz, ms) {
+  const deadline = performance.now() + 2000;
+  while (ms > 0) {
+    const step = Math.min(50, ms);
+    mock.timers.tick(step);
+    ms -= step;
+    while (ptz.busy || ptz._positionRefreshInFlight) {
+      assert.ok(performance.now() < deadline, 'loopback PTZ request did not finish');
+      await setImmediate();
+    }
+  }
+}
 const SOAP_NS = 'xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl" xmlns:tt="http://www.onvif.org/ver10/schema"';
 const soapOk = (inner) => `<?xml version="1.0" encoding="utf-8"?><s:Envelope ${SOAP_NS}><s:Body>${inner}</s:Body></s:Envelope>`;
 const MOTOR = new Set(['RelativeMove', 'AbsoluteMove', 'ContinuousMove', 'GotoPreset', 'Stop']);
@@ -90,9 +106,9 @@ await test('a RelativeMove marks the reading stale, then one GetStatus after set
   assert.ok(!near(moved, before.position), 'mock camera moved');
   assert.equal(ptz.positionTelemetry().positionStale, true, 'stale right after the move');
   assert.ok(near(ptz.positionTelemetry().position, before.position), 'value not overwritten with a guess');
-  await sleep(400);
+  await advance(ptz, 400);
   assert.equal(count('GetStatus', mark), 0, 'no read before the motor has settled (700 ms)');
-  await sleep(1000);
+  await advance(ptz, 1000);
   const tel = ptz.positionTelemetry();
   assert.ok(near(tel.position, moved), `refreshed to ${JSON.stringify(tel.position)}`);
   assert.equal(tel.positionStale, false);
@@ -108,11 +124,11 @@ await test('a burst of follow steps coalesces into one refresh after the last on
   const mark = calls.length;
   for (let i = 0; i < 4; i++) {
     await ptz.move({ xDeg: 5, yDeg: 0 });
-    await sleep(200);
+    await advance(ptz, 200);
   }
-  await sleep(500);
+  await advance(ptz, 500);
   assert.equal(count('GetStatus', mark), 0, 'still settling from the last step');
-  await sleep(600);
+  await advance(ptz, 600);
   assert.equal(count('GetStatus', mark), 1, 'one coalesced read');
   assert.ok(near(ptz.positionTelemetry().position, pos));
   await ptz.revoke();
@@ -123,13 +139,18 @@ await test('preset and absolute moves refresh after their longer settle; positio
   await ptz.warmUp({ probeCapabilities: false });
   await ptz.gotoPreset('3');
   assert.equal(ptz.positionTelemetry().positionStale, true);
-  await sleep(2900);
+  await advance(ptz, 2400);
+  assert.equal(ptz.positionTelemetry().positionStale, true);
+  await advance(ptz, 500);
   assert.ok(near(ptz.positionTelemetry().position, { x: 0.1, y: 0.9 }));
   assert.equal(ptz.positionTelemetry().positionStale, false);
   const abs = await ptz.absoluteMove(0.2, 0.2); // mock ignores AbsoluteMove: the camera did not move
   assert.equal(abs.ok, true);
   assert.equal(ptz.positionTelemetry().positionStale, true);
-  await sleep(2900);
+  await advance(ptz, 2400);
+  assert.equal(ptz.positionTelemetry().positionStale, true);
+  await advance(ptz, 500);
+  assert.equal(ptz.positionTelemetry().positionStale, false);
   assert.ok(near(ptz.positionTelemetry().position, { x: 0.1, y: 0.9 }), 'measured, not the requested 0.2,0.2');
   await ptz.revoke();
 });
@@ -138,19 +159,15 @@ await test('ContinuousMove stays stale until a confirmed Stop, then refreshes pr
   const ptz = make();
   await ptz.warmUp();
   assert.equal((await ptz.ensureStopVerified()).ok, true);
-  await sleep(700);
+  await advance(ptz, 700);
   const mark = calls.length;
   assert.equal((await ptz.manualMove(40, 0)).ok, true);
   assert.equal(ptz.positionTelemetry().positionStale, true);
-  await sleep(200);
+  await advance(ptz, 200);
+  assert.equal(count('GetStatus', mark), 0, 'no refresh during continuous motion');
   assert.equal((await ptz.stopMove()).ok, true);
-  // A confirmed Stop cuts the settle to ~400 ms, so the refresh lands ~500 ms after Stop (later only if a busy
-  // check defers it). Without that cut it would wait for the 2.2 s ContinuousMove settle. Wait on the read, not a
-  // fixed sleep, but keep the bound well under the uncut settle so the test still catches that regression.
-  const stoppedAt = Date.now();
-  const refreshDeadline = stoppedAt + 1500;
-  while ((count('GetStatus', mark) < 1 || ptz.positionTelemetry().positionStale) && Date.now() < refreshDeadline) await sleep(20);
-  assert.ok(count('GetStatus', mark) >= 1, `refreshed after Stop (within 1500 ms; waited ${Date.now() - stoppedAt} ms)`);
+  await advance(ptz, 1500);
+  assert.ok(count('GetStatus', mark) >= 1, 'refresh within 1500 ms of Stop, before the 2200 ms continuous settle');
   assert.equal(ptz.positionTelemetry().positionStale, false);
   await ptz.revoke();
 });
@@ -161,7 +178,7 @@ await test('a failing background read leaves connection, cooldown and backoff st
   await ptz.move({ xDeg: 5, yDeg: 0 });
   const realPort = ptz.port;
   ptz.port = 9; // discard port: the read fails
-  await sleep(1100);
+  await advance(ptz, 1100);
   assert.ok(ptz.positionRefreshes >= 1, 'a read was attempted');
   assert.equal(ptz._connected, true, 'still connected (follow keeps the direct-ONVIF cooldown)');
   assert.equal(ptz._unreachableUntil, 0, 'no unreachable backoff');
@@ -191,12 +208,12 @@ await test('no background reads while the circuit is open or after revoke', asyn
   await ptz.move({ xDeg: 5, yDeg: 0 });
   ptz._circuitOpenUntil = Date.now() + 60_000;
   const mark = calls.length;
-  await sleep(1100);
+  await advance(ptz, 1100);
   assert.equal(count('GetStatus', mark), 0);
   ptz._circuitOpenUntil = 0;
   await ptz.revoke();
   ptz.schedulePositionRefresh();
-  await sleep(300);
+  await advance(ptz, 300);
   assert.equal(count('GetStatus', mark), 0);
 });
 
@@ -213,20 +230,22 @@ await test('tracker state and follow end: positionAt/positionAgeMs/positionStale
   assert.equal(typeof st.positionAgeMs, 'number');
   assert.equal(st.positionStale, false);
   tracker.objects.set('p', { id: 'p', label: 'person', sub_label: null, score: 0.9, zones: [], box: [0.8, 0.3, 0.1, 0.5], updatedAt: Date.now() });
+  const mark = calls.length;
   await tracker.startFollow({ id: 'p' });
-  await sleep(50);
-  assert.ok(motorCount() > 0 && tracker.getState().positionStale === true, 'follow step made it stale');
+  await advance(ptz, 50);
+  assert.ok(motorCount(mark) > 0 && tracker.getState().positionStale === true, 'follow step made it stale');
   let scheduled = 0;
   const orig = ptz.schedulePositionRefresh.bind(ptz);
   ptz.schedulePositionRefresh = (...a) => { scheduled++; return orig(...a); };
   await tracker.stopFollow({ restoreHw: false });
   assert.equal(scheduled, 1, 'follow end schedules a refresh');
-  await sleep(1100);
+  await advance(ptz, 1100);
   const after = tracker.getState();
   assert.ok(near(after.position, pos), 'reports where the follow left the camera');
   assert.equal(after.positionStale, false);
   await ptz.revoke();
 });
 
+mock.timers.reset();
 server.close();
 console.log(`PASS C210 PTZ position freshness tests (${passed})`);
