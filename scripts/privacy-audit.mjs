@@ -186,7 +186,8 @@ function main() {
   if (findings.length > 0) {
     console.error(`PRIVACY AUDIT FAILED (${findings.length} finding(s) across ${files.length} ${mode} files):`);
     for (const f of findings) {
-      console.error(`  - ${f.file}${f.line ? `:${f.line}` : ''} [${f.rule}]: ${f.match}`);
+      const detail = process.env.CI ? '' : `: ${f.match}`;
+      console.error(`  - ${f.file}${f.line ? `:${f.line}` : ''} [${f.rule}]${detail}`);
     }
     process.exit(1);
   }
