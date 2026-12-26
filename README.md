@@ -329,6 +329,9 @@ npm run check
 # Automated privacy & secret leak audit across all tracked files
 npm run audit:privacy
 
+# Replay two offline test-writing tasks with baseline and reference answers
+npm run eval:timing
+
 # Run ALL offline test suites (C660 + Tapo C210 + Reolink Doorbell + Multi-Camera Hub)
 npm test
 
@@ -338,6 +341,8 @@ npm run test:c210
 npm run test:reolink
 npm run test:hub
 ```
+
+The [timing evals](scripts/evals/timing/README.md) score proposed tests against delayed successes and deliberately broken camera behavior. They use a virtual clock and run separately from the camera suites.
 
 ## Security & Privacy Highlights
 

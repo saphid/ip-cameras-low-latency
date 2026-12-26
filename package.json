@@ -21,7 +21,8 @@
     "test:c210:py": "cameras/tapo-c210/fast_detector/.venv/bin/python -B -m pytest -q -p no:cacheprovider cameras/tapo-c210/fast_detector/test_detector.py",
     "test:reolink": "node cameras/reolink-doorbell/tests/test_raw_flv.mjs && node cameras/reolink-doorbell/tests/test_viewer_e2e.mjs && node cameras/reolink-doorbell/tests/test_zone_colors.mjs",
     "test:hub": "node hub/tests/test_cameras_hub.mjs && node hub/tests/test_frame_ancestors.mjs && node hub/tests/test_viewer_bare_mode.mjs && node hub/tests/test_follow_engine.mjs && node hub/tests/test_follow_e2e.mjs",
-    "audit:privacy": "node scripts/privacy-audit.mjs"
+    "audit:privacy": "node scripts/privacy-audit.mjs",
+    "eval:timing": "node scripts/evals/timing/run.mjs"
   },
   "keywords": [
     "ip-camera",
