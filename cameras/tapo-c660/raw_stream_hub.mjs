@@ -1477,6 +1477,8 @@ export class RawTapoStreamHub {
             }
           }
         });
+        // A warm stream can replay the keyframe before subscribe returns its cleanup function.
+        if (settled) unsub();
       } catch (err) {
         finish(err);
       }
