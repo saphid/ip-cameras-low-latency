@@ -21,6 +21,7 @@ import { execFileSync } from 'node:child_process';
 import { performance } from 'node:perf_hooks';
 import { createRequire } from 'node:module';
 
+import { streamFixtures } from './stream_fixtures.mjs';
 import { loadConfig } from '../config.mjs';
 import {
   RawTapoStreamHub,
@@ -1079,8 +1080,7 @@ async function main() {
 
   let mockServer = null;
   let hub = null;
-  let tmpH264Mp4 = null;
-  let tmpHevcMp4 = null;
+  let fixtures;
   let synth720pExtradata = null;
   let aus720p = null;
   let aus4k = null;
@@ -1098,25 +1098,15 @@ async function main() {
       });
     } else {
       console.log('\n=== OFFLINE MODE (default; pass --live for strictly read-only live verification) ===');
-      console.log('Generating synthetic 720p H.264 High + 4K HEVC Main fixtures via ffmpeg:');
-
-      tmpH264Mp4 = path.join(os.tmpdir(), `tapo-test-720p-${process.pid}.mp4`);
-      execFileSync(FFMPEG_BIN, [
-        '-hide_banner', '-loglevel', 'error', '-y',
-        '-f', 'lavfi', '-i', 'testsrc2=size=1280x720:rate=16.4:duration=2.2',
-        '-c:v', 'libx264', '-preset', 'veryfast', '-profile:v', 'high', '-level:v', '4.1',
-        '-x264-params', 'keyint=30:min-keyint=30:bframes=0:repeat-headers=1',
-        '-pix_fmt', 'yuv420p',
-        tmpH264Mp4,
-      ]);
+      fixtures = streamFixtures(FFMPEG_BIN);
 
       const probeJson = JSON.parse(execFileSync(FFPROBE_BIN, [
         '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=extradata_size',
-        '-of', 'json', tmpH264Mp4,
+        '-of', 'json', fixtures.h264,
       ], { encoding: 'utf8' }));
       const rawExtraTxt = execFileSync(FFPROBE_BIN, [
         '-v', 'error', '-select_streams', 'v:0', '-show_data', '-show_entries', 'stream=extradata',
-        '-of', 'default=nw=1:nk=1', tmpH264Mp4,
+        '-of', 'default=nw=1:nk=1', fixtures.h264,
       ], { encoding: 'utf8' });
       const hexBytes = [];
       for (const line of rawExtraTxt.split('\n')) {
@@ -1130,19 +1120,10 @@ async function main() {
       if (hexBytes.length === probeJson.streams[0].extradata_size) {
         synth720pExtradata = Buffer.from(hexBytes);
       }
-      aus720p = extractAnnexBAusFromMp4(tmpH264Mp4, false, 35);
+      aus720p = extractAnnexBAusFromMp4(fixtures.h264, false, 35);
       console.log(`  Generated ${aus720p.length} synthetic 1280x720 H.264 High AUs via libx264`);
 
-      tmpHevcMp4 = path.join(os.tmpdir(), `tapo-test-4k-${process.pid}.mp4`);
-      execFileSync(FFMPEG_BIN, [
-        '-hide_banner', '-loglevel', 'error', '-y',
-        '-f', 'lavfi', '-i', 'testsrc2=size=3840x2160:rate=16.4:duration=2.0',
-        '-c:v', 'libx265', '-preset', 'ultrafast',
-        '-x265-params', 'keyint=30:min-keyint=30:bframes=0:repeat-headers=1:log-level=error',
-        '-pix_fmt', 'yuv420p',
-        tmpHevcMp4,
-      ]);
-      aus4k = extractAnnexBAusFromMp4(tmpHevcMp4, true, 32);
+      aus4k = extractAnnexBAusFromMp4(fixtures.hevc, true, 32);
       console.log(`  Generated ${aus4k.length} synthetic 3840x2160 HEVC Main AUs via libx265`);
 
       const mockUser = 'mocktapo';
@@ -1295,8 +1276,7 @@ async function main() {
   } finally {
     if (hub) hub.stopAll();
     if (mockServer) await mockServer.close();
-    if (tmpH264Mp4) { try { fs.unlinkSync(tmpH264Mp4); } catch {} }
-    if (tmpHevcMp4) { try { fs.unlinkSync(tmpHevcMp4); } catch {} }
+    fixtures?.cleanup?.();
   }
 }
 
