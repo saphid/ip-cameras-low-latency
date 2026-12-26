@@ -28,6 +28,7 @@ import { createRequire } from 'node:module';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
+import { streamFixtures } from './stream_fixtures.mjs';
 import { loadConfig } from '../config.mjs';
 import { splitAnnexB } from '../raw_stream_hub.mjs';
 import { FrigatePersonTracker } from '../ptz_tracker.mjs';
@@ -520,35 +521,18 @@ function countChildDaemons(parentPid) {
 async function main() {
   await runUnitChecks();
 
-  console.log('\n=== 2. Generating Synthetic 720p H.264 + 4K HEVC Fixtures ===');
-  const tmpH264Mp4 = path.join(os.tmpdir(), `tapo-e2e-720p-${process.pid}.mp4`);
-  const tmpHevcMp4 = path.join(os.tmpdir(), `tapo-e2e-4k-${process.pid}.mp4`);
+  console.log('\n=== 2. Synthetic 720p H.264 + 4K HEVC Fixtures ===');
+  const fixtures = streamFixtures(FFMPEG_BIN, { hevcSeconds: 1.5 });
   const tmpEnv = path.join(os.tmpdir(), `tapo-e2e-empty-${process.pid}.env`);
   let mockTapo = null;
   let serverProc = null;
   let browser = null;
 
   try {
-    execFileSync(FFMPEG_BIN, [
-      '-hide_banner', '-loglevel', 'error', '-y',
-      '-f', 'lavfi', '-i', 'testsrc2=size=1280x720:rate=16.4:duration=2.2',
-      '-c:v', 'libx264', '-preset', 'veryfast', '-profile:v', 'high', '-level:v', '4.1',
-      '-x264-params', 'keyint=30:min-keyint=30:bframes=0:repeat-headers=1',
-      '-pix_fmt', 'yuv420p',
-      tmpH264Mp4,
-    ]);
-    const aus720p = extractAnnexBAusFromMp4(tmpH264Mp4, false, 36);
+    const aus720p = extractAnnexBAusFromMp4(fixtures.h264, false, 36);
     assert(aus720p.length >= 15);
 
-    execFileSync(FFMPEG_BIN, [
-      '-hide_banner', '-loglevel', 'error', '-y',
-      '-f', 'lavfi', '-i', 'testsrc2=size=3840x2160:rate=16.4:duration=1.5',
-      '-c:v', 'libx265', '-preset', 'ultrafast',
-      '-x265-params', 'keyint=30:min-keyint=30:bframes=0:repeat-headers=1:log-level=error',
-      '-pix_fmt', 'yuv420p',
-      tmpHevcMp4,
-    ]);
-    const aus4k = extractAnnexBAusFromMp4(tmpHevcMp4, true, 20);
+    const aus4k = extractAnnexBAusFromMp4(fixtures.hevc, true, 20);
     assert(aus4k.length >= 5);
     console.log(`  Generated ${aus720p.length} synthetic 720p H.264 AUs + ${aus4k.length} 4K HEVC AUs`);
 
@@ -979,8 +963,7 @@ async function main() {
       assert.equal(countChildDaemons(srvPid), 0, 'orphan child processes left behind by server.mjs');
     }
     if (mockTapo) await mockTapo.close();
-    try { fs.unlinkSync(tmpH264Mp4); } catch {}
-    try { fs.unlinkSync(tmpHevcMp4); } catch {}
+    fixtures.cleanup?.();
     try { fs.unlinkSync(tmpEnv); } catch {}
   }
 
