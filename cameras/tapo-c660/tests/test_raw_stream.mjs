@@ -801,6 +801,11 @@ async function testWarmGopCatchup(hub, streamKey) {
   assert(sawConfig, `${streamKey}: warm 2nd subscriber did not receive 0x01 config immediately`);
   assert(sawKey, `${streamKey}: warm 2nd subscriber did not receive keyframe 0x02 immediately`);
   assert(keyAt < 5.0, `${streamKey}: warm catch-up took ${keyAt.toFixed(3)}ms (must be < 5 ms)`);
+
+  const viewers = hub.getStatus()[streamKey].subscribers;
+  const snapshot = await hub.captureKeyframe(streamKey);
+  assert(snapshot.annexB.length > 100);
+  assert.equal(hub.getStatus()[streamKey].subscribers, viewers, `${streamKey}: warm snapshot left a subscriber behind`);
   return { cfgAt, keyAt, replayCount };
 }
 
