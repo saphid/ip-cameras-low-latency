@@ -21,6 +21,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { upgradeWebSocket } from '../raw_ws.mjs';
 
@@ -30,8 +31,6 @@ const CHROME_BIN = process.env.CHROME_BIN || '/usr/bin/google-chrome';
 const PLAYWRIGHT_PATH = (process.env.PLAYWRIGHT_PATH || '').trim();
 const MOCK_USER = 'mockreolink';
 const MOCK_PASS = 'mockdoorbellpass99';
-
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function buildFlvTag(tagType, tsMs, payload) {
   const buf = Buffer.allocUnsafe(11 + payload.length + 4);
@@ -709,7 +708,7 @@ async function main() {
     if (serverProc && serverProc.exitCode === null) {
       const exitP = new Promise((r) => serverProc.once('exit', r));
       serverProc.kill('SIGTERM');
-      await Promise.race([exitP, sleep(3000)]);
+      await Promise.race([exitP, sleep(3000, undefined, { ref: false })]);
       if (serverProc.exitCode === null) serverProc.kill('SIGKILL');
     }
     if (mockFlv) await mockFlv.close();

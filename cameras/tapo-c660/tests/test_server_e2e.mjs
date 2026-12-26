@@ -25,6 +25,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 import { loadConfig } from '../config.mjs';
@@ -50,7 +51,6 @@ const MOCK_PASS = 'mocksecret123xyz';
 
 const md5hex = (s) => crypto.createHash('md5').update(s).digest('hex');
 const md5buf = (s) => crypto.createHash('md5').update(s).digest();
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function resolveChromiumLaunch() {
   const require = createRequire(import.meta.url);
@@ -971,10 +971,10 @@ async function main() {
       const srvPid = serverProc.pid;
       const exitP = new Promise((res) => serverProc.once('exit', res));
       serverProc.kill('SIGTERM');
-      await Promise.race([exitP, sleep(3500)]);
+      await Promise.race([exitP, sleep(3500, undefined, { ref: false })]);
       if (serverProc.exitCode === null) {
         serverProc.kill('SIGKILL');
-        await Promise.race([exitP, sleep(1000)]);
+        await Promise.race([exitP, sleep(1000, undefined, { ref: false })]);
       }
       assert.equal(countChildDaemons(srvPid), 0, 'orphan child processes left behind by server.mjs');
     }
