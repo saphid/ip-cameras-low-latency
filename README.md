@@ -320,6 +320,8 @@ With `FAST_DETECTOR=1` the C210 server steers software follow from its own perso
 
 Every test suite runs **100% offline** by default using synthetic FFmpeg H.264/HEVC/FLV/fMP4 fixtures and loopback mock servers — **zero LAN packets** unless `--live` is explicitly passed.
 
+GitHub Actions runs `npm run audit:privacy`, `npm run check`, and `npm test` on pull requests and pushes to `main`. The Ubuntu job uses Node.js 24, FFmpeg, and the Python packages in `requirements.txt`. Playwright browser checks and the separate Python detector suite remain optional local checks.
+
 ```bash
 # Syntax check all JS modules, all 4 embedded HTML scripts, and Python daemon
 npm run check
