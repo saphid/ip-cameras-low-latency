@@ -2238,9 +2238,11 @@ export class FrigatePersonTracker {
     if (!force && now - this.lastBroadcast < 80) return;
     this.lastBroadcast = now;
     const state = this.getState();
-    const payload = `data: ${JSON.stringify(state)}\n\n`;
-    for (const res of this.clients) {
-      try { res.write(payload); } catch { this.clients.delete(res); }
+    if (this.clients.size > 0) {
+      const payload = `data: ${JSON.stringify(state)}\n\n`;
+      for (const res of this.clients) {
+        try { res.write(payload); } catch { this.clients.delete(res); }
+      }
     }
     for (const fn of this.wsListeners) {
       try { fn(state); } catch { this.wsListeners.delete(fn); }
