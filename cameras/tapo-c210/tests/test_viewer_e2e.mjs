@@ -146,7 +146,7 @@ async function runOfflineE2E() {
   );
 
   // 1. Mock Tapo port-8800 server
-  let activeCamConns = 0;
+  const activeCamConns = new Set();
   const mockStreamServer = net.createServer((sock) => {
     let reqBuf = '';
     let started = false;
@@ -160,7 +160,7 @@ async function runOfflineE2E() {
         sock.end('HTTP/1.0 401 Unauthorized\r\nWWW-Authenticate: Digest realm="TP-Link IP-Camera",nonce="n1",qop="auth",opaque="o1"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
         return;
       }
-      activeCamConns++;
+      activeCamConns.add(sock);
       const key = md5buf(`${KX_NONCE}:${MOCK_PASS}`);
       const iv = md5buf(`${MOCK_USER}:${KX_NONCE}`);
       sock.write(`HTTP/1.0 200 OK\r\nContent-Type: multipart/mixed; boundary=--device-stream-boundary--\r\nKey-Exchange: nonce="${KX_NONCE}"\r\n\r\n`);
@@ -191,7 +191,8 @@ async function runOfflineE2E() {
       timer = setInterval(sendFrame, 40);
     });
     sock.on('close', () => {
-      if (timer) { clearInterval(timer); timer = null; activeCamConns = Math.max(0, activeCamConns - 1); }
+      clearInterval(timer);
+      activeCamConns.delete(sock);
     });
   });
 
@@ -365,6 +366,7 @@ async function runOfflineE2E() {
   if (!chromium) {
     assert.equal(go2rtcRequests.length, 0, 'Offline raw-only mode must make 0 calls to go2rtc');
     console.log(`PASS offline Tapo C210 HTTP/security/snapshot E2E: snapJpeg=${snapBuf.length}B go2rtcCalls=0 (SKIP browser: set PLAYWRIGHT_PATH)`);
+    for (const sock of activeCamConns) sock.destroy();
     srv.kill('SIGTERM');
     mockStreamServer.close();
     mockOnvifServer.close();
@@ -529,7 +531,7 @@ async function runOfflineE2E() {
   await sseDrain;
   frigatePerson = null;
   await sleep(600);
-  assert.equal(activeCamConns, 0, 'Camera stream connection must close cleanly after idle');
+  assert.equal(activeCamConns.size, 0, 'Camera stream connection must close cleanly after idle');
 
   srv.kill('SIGTERM');
   await new Promise((r) => srv.once('exit', r));
