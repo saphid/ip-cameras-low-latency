@@ -765,7 +765,7 @@ export class FrontDoorStateHub {
     if (!this.active || myGen !== this.activationGen || this.frigateDisabled) return;
     try {
       const r = await fetch(
-        `${this.frigateHttp}/api/events?cameras=${encodeURIComponent(this.frigateCamera)}&in_progress=1&limit=12`,
+        `${this.frigateHttp}/api/events?cameras=${encodeURIComponent(this.frigateCamera)}&in_progress=1&limit=12&include_thumbnails=0`,
         { signal: combineSignal(signal, 3000) }
       );
       if (!r.ok || !this.active || myGen !== this.activationGen) return;
