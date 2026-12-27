@@ -1130,7 +1130,7 @@ export class FrigatePersonTracker {
     if (!this._hasListeners() && !this.follow) return;
     try {
       const r = await fetch(
-        `${FRIGATE_HTTP}/api/events?cameras=${FRIGATE_CAMERA}&in_progress=1&limit=12`,
+        `${FRIGATE_HTTP}/api/events?cameras=${FRIGATE_CAMERA}&in_progress=1&limit=12&include_thumbnails=0`,
         { signal: AbortSignal.timeout(3000) }
       );
       if (!r.ok) return;
