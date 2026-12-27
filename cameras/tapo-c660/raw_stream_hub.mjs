@@ -13,15 +13,14 @@ import net from 'node:net';
 import crypto from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { loadTapoCredsFromFrigateConfig } from './config.mjs';
+import { createTapoMultipartReader } from '../tapo_multipart.mjs';
 
 const DEFAULT_TAPO_PORT = 8800;
 const DEFAULT_IDLE_SHUTDOWN_MS = 25_000;
 const MAX_GOP_FRAMES = 60;
-const MAX_INCOMING_BUF_BYTES = 8 * 1024 * 1024;
 const MAX_VIDEO_PES_BYTES = 4 * 1024 * 1024;
 const MAX_AUDIO_PES_BYTES = 256 * 1024;
 
-const BOUNDARY = Buffer.from('----device-stream-boundary--');
 const START3 = Buffer.from([0x00, 0x00, 0x01]);
 const START4 = Buffer.from([0x00, 0x00, 0x00, 0x01]);
 const PTS_MODULO = 1n << 33n;
@@ -865,10 +864,13 @@ class RawTapoStream {
       s2.destroy();
     });
 
-    let buf = Buffer.alloc(0);
-    let headerParsed = false;
+    let header = Buffer.alloc(0);
     let key = null;
     let iv = null;
+    const readParts = createTapoMultipartReader(
+      (payload, encrypted) => this._processMp2tPart(payload, encrypted, key, iv),
+      () => this._resetConnectionDemuxState(),
+    );
 
     s2.on('error', (err) => {
       if (this.connGen !== gen) return;
@@ -880,18 +882,17 @@ class RawTapoStream {
         s2.destroy();
         return;
       }
-      buf = buf.length === 0 ? chunk : Buffer.concat([buf, chunk]);
-
-      if (!headerParsed) {
-        const idx = buf.indexOf('\r\n\r\n');
+      if (header !== null) {
+        header = header.length === 0 ? chunk : Buffer.concat([header, chunk]);
+        const idx = header.indexOf('\r\n\r\n');
         if (idx === -1) {
-          if (buf.length > 64 * 1024) {
+          if (header.length > 64 * 1024) {
             this.lastError = 'tapo response header too large';
             s2.destroy();
           }
           return;
         }
-        const hdrStr = buf.subarray(0, idx).toString('latin1');
+        const hdrStr = header.subarray(0, idx).toString('latin1');
         const kx = (hdrStr.match(/Key-Exchange:\s*([^\r\n]+)/i) || [])[1] || '';
         const kNonce = (kx.match(/nonce="([^"]+)"/) || [])[1];
         if (!kNonce) {
@@ -901,55 +902,13 @@ class RawTapoStream {
         }
         key = md5buf(`${kNonce}:${creds.pass}`);
         iv = md5buf(`${creds.user}:${kNonce}`);
-        buf = idx + 4 >= buf.length ? Buffer.alloc(0) : Buffer.from(buf.subarray(idx + 4));
-        headerParsed = true;
+        chunk = header.subarray(idx + 4);
+        header = null;
         this.lastError = null;
         this.reconnectDelayMs = 1000;
       }
 
-      while (buf.length > 0) {
-        const bIdx = buf.indexOf(BOUNDARY);
-        if (bIdx === -1) {
-          if (buf.length > BOUNDARY.length) {
-            buf = Buffer.from(buf.subarray(buf.length - BOUNDARY.length));
-          }
-          break;
-        }
-
-        let pStart = bIdx + BOUNDARY.length;
-        if (pStart + 2 > buf.length) break;
-        if (buf[pStart] === 0x0d && buf[pStart + 1] === 0x0a) pStart += 2;
-        else if (buf[pStart] === 0x0a) pStart += 1;
-
-        const pHdrEnd = buf.indexOf('\r\n\r\n', pStart);
-        if (pHdrEnd === -1) break;
-
-        const pHdr = buf.subarray(pStart, pHdrEnd).toString('latin1');
-        const cl = parseInt((pHdr.match(/Content-Length:\s*(\d+)/i) || [])[1] || '0', 10);
-        const ct = ((pHdr.match(/Content-Type:\s*([^\r\n;]+)/i) || [])[1] || '').trim().toLowerCase();
-        const enc = ((pHdr.match(/X-If-Encrypt:\s*(\d+)/i) || [])[1] || '0').trim();
-        const payStart = pHdrEnd + 4;
-        if (payStart + cl > buf.length) break;
-
-        const pay = buf.subarray(payStart, payStart + cl);
-        const nextOff = payStart + cl;
-        buf = nextOff >= buf.length ? Buffer.alloc(0) : buf.subarray(nextOff);
-
-        if (ct === 'video/mp2t' && cl > 0) {
-          this._processMp2tPart(pay, enc === '1', key, iv);
-        }
-      }
-
-      if (buf.length > MAX_INCOMING_BUF_BYTES) {
-        buf = Buffer.from(buf.subarray(buf.length - 1024 * 1024));
-        this.vPes = null;
-        this.aPes = null;
-        this.videoReady = false;
-        this.gopFrames = [];
-        this.gopTruncated = false;
-        this.lastVideoCc = null;
-        this.lastAudioCc = null;
-      }
+      readParts(chunk);
     });
 
     s2.on('close', () => {
