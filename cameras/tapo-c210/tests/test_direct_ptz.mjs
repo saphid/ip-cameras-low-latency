@@ -14,6 +14,8 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { execFileSync } from 'node:child_process';
+import { mock } from 'node:test';
+import { setImmediate } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import {
@@ -500,12 +502,20 @@ assert.equal(mockFallback.hwAutoTrack, false, 'Follow paused HW Auto-Track');
   pubR5._spawnPipeline = async () => { spawnCalls++; };
   pubR5.running = true;
   pubR5.refCount = 0;
-  pubR5._scheduleReconnect();
-  // Patch timer delay via immediate test check: wait 1600ms
-  await sleep(1650);
-  assert.equal(spawnCalls, 1, 'R5: publisher with refCount=0 but consumers>0 MUST reconnect');
-  assert.equal(stoppedCalls, 0);
-  pubR5.stop();
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    pubR5._scheduleReconnect();
+    mock.timers.tick(1499);
+    await setImmediate();
+    assert.equal(spawnCalls, 0, 'R5: reconnect must wait for the 1500ms backoff');
+    mock.timers.tick(1650 - 1499);
+    await setImmediate();
+    assert.equal(spawnCalls, 1, 'R5: publisher with refCount=0 but consumers>0 MUST reconnect');
+    assert.equal(stoppedCalls, 0);
+  } finally {
+    pubR5.stop();
+    mock.timers.reset();
+  }
 
   let failStopped = 0;
   const pubR6 = new TapoPublisher('back_deck_2k', 'HD', {
