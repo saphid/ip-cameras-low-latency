@@ -14,6 +14,7 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { subscribe } from 'node:diagnostics_channel';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadConfig, resolvePythonBin } from '../config.mjs';
@@ -77,34 +78,14 @@ function assertActuationAllowed(date = new Date(), timeZone = ACTUATION_TZ) {
   return info;
 }
 
-function countDaemonProcesses() {
-  try {
-    const out = execFileSync('pgrep', ['-af', 'tapo_ptz_daemon\\.py'], { encoding: 'utf8' });
-    return out
-      .trim()
-      .split('\n')
-      .filter((line) => /^\d+\s+\S*python\S*\s+.*tapo_ptz_daemon\.py\b/.test(line))
-      .length;
-  } catch {
-    return 0;
-  }
-}
-
-function getDaemonPids() {
-  try {
-    const out = execFileSync('pgrep', ['-af', 'tapo_ptz_daemon\\.py'], { encoding: 'utf8' });
-    return new Set(
-      out
-        .trim()
-        .split('\n')
-        .filter((line) => /^\d+\s+\S*python\S*\s+.*tapo_ptz_daemon\.py\b/.test(line))
-        .map((line) => parseInt(line.trim().split(/\s+/)[0], 10))
-        .filter(Number.isFinite)
-    );
-  } catch {
-    return new Set();
-  }
-}
+const daemonPids = new Set();
+subscribe('child_process', ({ process: child }) => {
+  child.once('spawn', () => {
+    if (!child.spawnargs.includes(path.join(SRC_DIR, 'tapo_ptz_daemon.py'))) return;
+    daemonPids.add(child.pid);
+    child.once('exit', () => daemonPids.delete(child.pid));
+  });
+});
 
 function makeMockFallback() {
   return {
@@ -2371,7 +2352,6 @@ async function runR5ActuationGuardTests() {
 }
 
 async function runUnitAndIntegrationTests() {
-  const preExistingDaemonPids = getDaemonPids();
   console.log('=== 1. Offline Unit & Mock-Daemon IPC Integration Tests ===');
 
   // 1a. Axis sign & clamping tests
@@ -2412,7 +2392,6 @@ async function runUnitAndIntegrationTests() {
     assert.equal(w0.ok, true);
     assert.equal(w0.connected, true);
     assert.equal(w0.transport, 'direct-443');
-    const daemonPids = getDaemonPids();
     assert.ok(daemonPids.has(ptzOk._proc.pid), 'cleanup check must see the running mock daemon');
     assert.equal(ptzOk.stopSupported, false, 'stopSupported must stay false when probeCapabilities is false');
     // Verify cloudPassword was NEVER passed in daemon argv!
@@ -2723,9 +2702,7 @@ async function runUnitAndIntegrationTests() {
   await runRound5Tests();
   await runR5ActuationGuardTests();
 
-  await sleep(150);
-  const newLingering = [...getDaemonPids()].filter((pid) => !preExistingDaemonPids.has(pid));
-  assert.equal(newLingering.length, 0, `Expected 0 new lingering tapo_ptz_daemon.py processes, found ${newLingering.length}`);
+  assert.equal(daemonPids.size, 0, 'mock daemons still running after the offline suite');
   console.log('  [PASS] Zero lingering Python daemon processes after offline suite');
 }
 
@@ -2804,7 +2781,6 @@ async function runLiveVerification() {
   if (!HOST) {
     throw new Error('--live requested, but TAPO_HOST is not configured in .env or environment');
   }
-  const prePids = getDaemonPids();
   if (ENABLE_ACTUATE) {
     const localTime = assertActuationAllowed();
     console.log(`\n=== 3. Live Tapo C660 (${HOST}:443) Verification + Daytime Actuation (${localTime.label}) ===`);
@@ -2867,9 +2843,7 @@ async function runLiveVerification() {
     };
   } finally {
     await ptz.close();
-    await sleep(150);
-    const lingering = [...getDaemonPids()].filter((pid) => !prePids.has(pid));
-    assert.equal(lingering.length, 0, `Expected 0 new lingering tapo_ptz_daemon.py processes after live run, found ${lingering.length}`);
+    assert.equal(daemonPids.size, 0, 'daemon still running after live verification');
     console.log('  [PASS] Clean close after live check (0 lingering Python processes)');
   }
 }
