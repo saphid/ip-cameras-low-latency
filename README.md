@@ -332,6 +332,9 @@ npm run audit:privacy
 # Replay two offline test-writing tasks with baseline and reference answers
 npm run eval:timing
 
+# Check C210 tracking repairs against a simulated camera
+npm run eval:follow
+
 # Run ALL offline test suites (C660 + Tapo C210 + Reolink Doorbell + Multi-Camera Hub)
 npm test
 
@@ -343,6 +346,8 @@ npm run test:hub
 ```
 
 The [timing evals](scripts/evals/timing/README.md) score proposed tests against delayed successes and deliberately broken camera behavior. They use a virtual clock and run separately from the camera suites.
+
+The [C210 follow exercise](scripts/evals/follow/README.md) scores tracker patches against six command sequences. It catches an extra switch write even when the final camera state looks correct.
 
 ## Security & Privacy Highlights
 
