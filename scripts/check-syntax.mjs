@@ -1,17 +1,17 @@
-import { execFileSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { globSync, readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-function checkModule(file, input) {
-  if (vm.SourceTextModule) {
-    // Parse each ES module separately, without linking imports or executing code.
-    new vm.SourceTextModule(input ?? readFileSync(file, 'utf8'), { identifier: file });
-    return;
-  }
+const vmFlag = '--experimental-vm-modules';
+if (!vm.SourceTextModule && !process.execArgv.includes(vmFlag)) {
+  const { error, status } = spawnSync(process.execPath, [vmFlag, import.meta.filename], { stdio: 'inherit' });
+  if (error) throw error;
+  process.exit(status ?? 1);
+}
 
-  // Keep direct `node scripts/check-syntax.mjs` calls working without the VM flag.
-  const args = input === undefined ? ['--check', file] : ['--input-type=module', '--check'];
-  execFileSync(process.execPath, args, { input, stdio: ['pipe', 'inherit', 'inherit'] });
+function checkModule(file, input) {
+  // Parse each ES module separately, without linking imports or executing code.
+  new vm.SourceTextModule(input ?? readFileSync(file, 'utf8'), { identifier: file });
 }
 
 for (const file of globSync('{cameras,hub,scripts}/**/*.{js,mjs}')) {
