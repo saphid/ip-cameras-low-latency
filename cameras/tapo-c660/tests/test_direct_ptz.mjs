@@ -2412,6 +2412,8 @@ async function runUnitAndIntegrationTests() {
     assert.equal(w0.ok, true);
     assert.equal(w0.connected, true);
     assert.equal(w0.transport, 'direct-443');
+    const daemonPids = getDaemonPids();
+    assert.ok(daemonPids.has(ptzOk._proc.pid), 'cleanup check must see the running mock daemon');
     assert.equal(ptzOk.stopSupported, false, 'stopSupported must stay false when probeCapabilities is false');
     // Verify cloudPassword was NEVER passed in daemon argv!
     assert.equal(ptzOk._proc.spawnargs.join(' ').includes(testSecret), false, 'cloudPassword MUST NEVER appear in daemon argv');
