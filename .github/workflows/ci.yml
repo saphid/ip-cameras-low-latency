@@ -28,10 +28,16 @@ jobs:
       - run: npm run check
       - name: Install offline test dependencies
         run: |
+          (
+            python3 -m venv .venv
+            .venv/bin/pip install --only-binary=:all: -r requirements.txt
+          ) &
+          python_pid=$!
           if ! command -v ffmpeg; then
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends ffmpeg
           fi
-          python3 -m venv .venv
-          .venv/bin/pip install --only-binary=:all: -r requirements.txt
+          wait "$python_pid"
       - run: npm test
+        env:
+          PARALLEL_TESTS: '1'
