@@ -405,11 +405,11 @@ export function createHubServer({
     name: cameraNames[c.id] || c.name,
     allowedWsPaths: c.allowedWsPaths instanceof Set ? c.allowedWsPaths : new Set(c.allowedWsPaths || []),
   }));
-  const knownFollowIds = (follow?.cameras || []).filter((id) => cameraList.some((c) => c.id === id));
+  const cameraMap = new Map(cameraList.map((c) => [c.id, c]));
+  const knownFollowIds = (follow?.cameras || []).filter((id) => cameraMap.has(id));
   // Unset, or only unknown/misspelled ids -> every camera can be followed (matches the client's fallback)
   const followIds = new Set(knownFollowIds.length ? knownFollowIds : cameraList.filter((c) => c.follow !== false).map((c) => c.id));
   const followLinks = (follow?.links || []).filter(([a, b]) => followIds.has(a) && followIds.has(b));
-  const cameraMap = new Map(cameraList.map((c) => [c.id, c]));
 
   const originPolicy = createOriginPolicy({
     envAllowedOrigins,
