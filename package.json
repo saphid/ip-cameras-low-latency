@@ -15,7 +15,7 @@
     "start:c210": "node cameras/tapo-c210/server.mjs",
     "start:reolink": "node cameras/reolink-doorbell/server.mjs",
     "check": "node --experimental-vm-modules scripts/check-syntax.mjs && python3 -B -m py_compile cameras/tapo-c660/tapo_ptz_daemon.py cameras/tapo-c210/fast_detector/detector.py cameras/tapo-c210/fast_detector/test_detector.py",
-    "test": "node cameras/tests/test_tapo_multipart.mjs && node cameras/tests/test_frigate_events.mjs && node scripts/run-suites.mjs test:c660 test:c210 test:reolink test:hub",
+    "test": "node cameras/tests/test_tapo_multipart.mjs && node cameras/tests/test_tapo_publishers.mjs && node cameras/tests/test_frigate_events.mjs && node scripts/run-suites.mjs test:c660 test:c210 test:reolink test:hub",
     "test:c660": "node scripts/run-suites.mjs test:c660:ptz test:c660:stream test:c660:ha",
     "test:c660:ptz": "node cameras/tapo-c660/tests/test_direct_ptz.mjs",
     "test:c660:stream": "node cameras/tapo-c660/tests/run_stream_tests.mjs",

@@ -627,9 +627,10 @@ export class TapoPublisher {
           }
         }, PIPE_BACKPRESSURE_STALL_MS);
         vPipe.once('drain', () => {
+          if (this.sock !== s2) return;
           vPipePaused = false;
           this._clearPipeStallTimer();
-          if (this.sock === s2 && !s2.destroyed && !this.stopping) {
+          if (!s2.destroyed && !this.stopping) {
             try { s2.resume(); } catch {}
           }
         });
