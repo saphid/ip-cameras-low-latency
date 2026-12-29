@@ -2166,7 +2166,7 @@
               if (configuring) {
                 if (isKey) preConfigFrames = [];
                 if ((isKey || preConfigFrames.length > 0) && preConfigFrames.length < 40) {
-                  preConfigFrames.push({ isKey, ptsUs, serverEpochMs, payload: u8.slice(18) });
+                  preConfigFrames.push({ isKey, ptsUs, serverEpochMs, payload });
                 }
               }
             } else {
