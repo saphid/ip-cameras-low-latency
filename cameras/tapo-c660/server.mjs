@@ -22,7 +22,7 @@ import { spawn } from 'node:child_process';
 import { applyCameraName, frameAncestorsCsp, loadConfig } from './config.mjs';
 import { HomeAssistantMqttBridge, loadMqttBridgeEnv } from './ha_mqtt_bridge.mjs';
 import { HomeAssistantPTZ, FrigatePersonTracker } from './ptz_tracker.mjs';
-import { createTapoMultipartReader } from '../tapo_multipart.mjs';
+import { createTapoMultipartReader, createTapoResponseHeaderReader } from '../tapo_multipart.mjs';
 import { RawTapoStreamHub } from './raw_stream_hub.mjs';
 import { DirectTapoPTZ } from './direct_tapo_ptz.mjs';
 import { upgradeWebSocket } from './raw_ws.mjs';
@@ -444,21 +444,23 @@ export class TapoPublisher {
 
     const s1 = net.connect(creds.port, creds.host, () => s1.write(buildReq()));
     s1.setTimeout(5000, () => s1.destroy());
-    let h1 = '';
+    const readChallenge = createTapoResponseHeaderReader();
+    let challenge;
     s1.on('error', (err) => {
       this.lastError = `tapo challenge failed: ${err.message}`;
     });
     s1.on('data', (d) => {
-      h1 += d.toString('latin1');
-      if (h1.includes('\r\n\r\n')) s1.destroy();
+      challenge = readChallenge(d);
+      if (challenge) s1.destroy();
     });
     s1.on('close', () => {
       if (this.stopping || this.ff !== ff) return;
+      const h1 = challenge?.header || '';
       const realm = (h1.match(/realm="([^"]+)"/) || [])[1];
       const nonce = (h1.match(/nonce="([^"]+)"/) || [])[1];
       const opaque = (h1.match(/opaque="([^"]+)"/) || [])[1] || '';
       if (!realm || !nonce) {
-        this.lastError = 'tapo digest challenge missing';
+        this.lastError = challenge?.tooLarge ? 'tapo response header too large' : 'tapo digest challenge missing';
         this._cleanupPipeline();
         this._scheduleReconnect();
         return;
@@ -480,7 +482,7 @@ export class TapoPublisher {
         s2.destroy();
       });
 
-      let headerBuf = Buffer.alloc(0);
+      let readHeader = createTapoResponseHeaderReader();
       let key = null;
       let iv = null;
       let videoStarted = false;
@@ -549,11 +551,15 @@ export class TapoPublisher {
 
       s2.on('data', (chunk) => {
         if (this.ff !== ff) { s2.destroy(); return; }
-        if (headerBuf !== null) {
-          headerBuf = Buffer.concat([headerBuf, chunk]);
-          const idx = headerBuf.indexOf('\r\n\r\n');
-          if (idx === -1) return;
-          const hdrStr = headerBuf.subarray(0, idx).toString('latin1');
+        if (readHeader) {
+          const result = readHeader(chunk);
+          if (!result) return;
+          if (result.tooLarge) {
+            this.lastError = 'tapo response header too large';
+            s2.destroy();
+            return;
+          }
+          const hdrStr = result.header;
           const kx = (hdrStr.match(/Key-Exchange:\s*([^\r\n]+)/i) || [])[1] || '';
           const kNonce = (kx.match(/nonce="([^"]+)"/) || [])[1];
           if (!kNonce) {
@@ -563,8 +569,8 @@ export class TapoPublisher {
           }
           key = md5buf(`${kNonce}:${creds.pass}`);
           iv = md5buf(`${creds.user}:${kNonce}`);
-          chunk = headerBuf.subarray(idx + 4);
-          headerBuf = null;
+          chunk = chunk.subarray(result.bodyOffset);
+          readHeader = null;
           this.lastError = null;
           console.log(`[${this.streamName}] connected to Tapo C660 (${this.resolution}/${this.videoCodec})`);
           this._onConnected();

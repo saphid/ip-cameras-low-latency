@@ -52,14 +52,72 @@ function encrypt(bytes) {
 }
 
 const response = Buffer.from('HTTP/1.1 200 OK\r\nKey-Exchange: nonce="nonce"\r\n\r\n');
+const challengeResponse = Buffer.from('HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Digest realm="test", nonce="n"\r\n\r\n');
 const sockets = [];
 function acceptStream(pub) {
   const challenge = sockets.shift();
   assert.ok(challenge, pub.lastError || 'expected a new connection');
-  challenge.receive(Buffer.from('HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Digest realm="test", nonce="n"\r\n\r\n'));
+  challenge.receive(challengeResponse.subarray(0, -1));
+  assert.ok(!challenge.destroyed);
+  challenge.receive(challengeResponse.subarray(-1));
+  assert.ok(challenge.destroyed);
   challenge.emit('close');
   assert.equal(pub.sock, sockets.shift());
   return { socket: pub.sock, video: pub.ff.stdio[3], audio: pub.ff.stdio[4] };
+}
+
+async function reconnect(pub, socket) {
+  socket.emit('close');
+  assert.equal(pub.ff, null);
+  assert.equal(pub.sock, null);
+  assert.ok(pub.reconnectTimer);
+  // Skip the backoff delay and run the same pipeline restart as the scheduled callback.
+  clearTimeout(pub.reconnectTimer);
+  pub.reconnectTimer = null;
+  await pub._spawnPipeline();
+}
+
+function paddedHeader(header, size) {
+  const prefix = Buffer.from('X-Padding: ');
+  const split = header.length - 2;
+  return Buffer.concat([header.subarray(0, split), prefix,
+    Buffer.alloc(size - header.length - prefix.length - 2, 0x61), Buffer.from('\r\n\r\n')]);
+}
+
+async function checkHeaderLimit(pub, key) {
+  const limit = 64 * 1024;
+  for (const header of [response, challengeResponse]) {
+    const oversized = paddedHeader(header, limit + 1);
+    for (const chunks of [
+      [oversized],
+      [oversized.subarray(0, 1024), oversized.subarray(1024)],
+      [Buffer.alloc(limit, 0x61)],
+    ]) {
+      const socket = header === response ? acceptStream(pub).socket : sockets.shift();
+      const [, , , video, audio] = pub.ff.stdio;
+      for (const chunk of chunks) socket.receive(chunk);
+      assert.ok(socket.destroyed, 'oversized header must close the socket');
+      await reconnect(pub, socket);
+      assert.equal(pub.lastError, 'tapo response header too large');
+      assert.ok(video.destroyed && audio.destroyed);
+      assert.deepEqual(video.writes, []);
+      assert.deepEqual(audio.writes, []);
+    }
+  }
+
+  const { socket, video } = acceptStream(pub);
+  const exact = paddedHeader(response, limit);
+  socket.receive(exact.subarray(0, -2));
+  socket.receive(Buffer.concat([exact.subarray(-2), part(key)]));
+  assert.deepEqual(video.writes, [key]);
+  await reconnect(pub, socket);
+
+  const next = acceptStream(pub);
+  const payload = Buffer.concat(Array(5600).fill(key));
+  next.socket.receive(Buffer.concat([response, part(payload)]));
+  assert.deepEqual(next.video.writes, [payload]);
+  assert.equal(pub.lastError, null);
+  await reconnect(pub, next.socket);
 }
 
 async function exercise(pub, pausesVideo) {
@@ -68,24 +126,20 @@ async function exercise(pub, pausesVideo) {
   pub.running = true;
   pub.refCount = 1;
   await pub._spawnPipeline();
-  const first = acceptStream(pub);
   const key = packet(0x44, pub.videoCodec === 'hevc' ? 0x40 : 0x67);
+  await checkHeaderLimit(pub, key);
   const delta = packet(0x44);
   const audio = packet(0x45);
   const pat = packet(0);
   const pmt = packet(0x1000);
 
   // Drop the connection while a second part is incomplete and the first write is blocked.
+  const first = acceptStream(pub);
   first.video.blocked = true;
   const partial = part(Buffer.alloc(4096));
   first.socket.receive(Buffer.concat([response, part(key), partial.subarray(0, partial.length / 2)]));
   assert.deepEqual(first.video.writes, [key]);
-  first.socket.emit('close');
-  assert.ok(pub.reconnectTimer);
-  // Skip the backoff delay and run the same pipeline restart as the scheduled callback.
-  clearTimeout(pub.reconnectTimer);
-  pub.reconnectTimer = null;
-  await pub._spawnPipeline();
+  await reconnect(pub, first.socket);
   const { socket, video, audio: sound } = acceptStream(pub);
   first.socket.receive(part(key));
   assert.deepEqual(first.video.writes, [key]);
