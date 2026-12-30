@@ -843,6 +843,8 @@
     let panY = 0.0;
     let targetPanX = 0.0;
     let targetPanY = 0.0;
+    let renderedPanX = 0;
+    let renderedPanY = 0;
 
     const smoothedBoxes = new Map();
 
@@ -1329,8 +1331,7 @@
         const zv = parseFloat(b.dataset.zoom);
         b.classList.toggle('active', Math.abs(zv - zoom) < 0.15);
       });
-      applyVideoTransform();
-      renderZoneOverlay();
+      renderPan();
       if (typeof updateStickVisual === 'function') {
         updateStickVisual(stickVec.dx, stickVec.dy);
       }
@@ -1340,6 +1341,13 @@
       const idx = ZOOM_PRESETS.findIndex((z) => Math.abs(z - zoom) < 0.15);
       const next = ZOOM_PRESETS[(idx + 1) % ZOOM_PRESETS.length];
       setZoom(next);
+    }
+
+    function renderPan() {
+      applyVideoTransform();
+      if (showZones) renderZoneOverlay();
+      renderedPanX = panX;
+      renderedPanY = panY;
     }
 
     function applyVideoTransform() {
@@ -2000,6 +2008,7 @@
     function mountWebCodecs(streamKey) {
       closePtzOnlyWs();
       videoEl.classList.remove('visible');
+      applyVideoTransform();
       displayCanvas.classList.add('visible');
 
       if (typeof VideoDecoder !== 'function') {
@@ -2397,6 +2406,7 @@
     function mountWebRtcOrMse(mode, opts = {}) {
       displayCanvas.classList.remove('visible');
       videoEl.classList.add('visible');
+      applyVideoTransform();
       ensurePtzOnlyWs();
       startVideoFrameTracking();
 
@@ -2794,8 +2804,8 @@
           const smooth = 1 - Math.exp(-18 * dt);
           panX += (targetPanX - panX) * smooth;
           panY += (targetPanY - panY) * smooth;
-          applyVideoTransform();
-          if (showZones) renderZoneOverlay();
+          // Pointer drags can change pan before this tick starts.
+          if (panX !== renderedPanX || panY !== renderedPanY) renderPan();
         }
 
         drawStoredFrame(fresh);
