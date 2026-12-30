@@ -954,6 +954,52 @@ function encodeAnnexBKeyframeToJpeg({ codec, annexB }, { signal = null, timeoutM
   });
 }
 
+// Compare the actual encoder input. Warm captures produce distinct Buffers for the same frame.
+const snapshotJobs = new Set();
+
+function shareSnapshotEncode(streamKey, frame, signal) {
+  let job;
+  for (const active of snapshotJobs) {
+    if (active.streamKey === streamKey && active.frame.codec === frame.codec &&
+        active.frame.annexB.equals(frame.annexB)) {
+      job = active;
+      break;
+    }
+  }
+  if (!job) {
+    const controller = new AbortController();
+    job = { streamKey, frame, controller, clients: new Set() };
+    snapshotJobs.add(job);
+    const finish = (err, jpeg) => {
+      snapshotJobs.delete(job);
+      for (const client of job.clients) client(err, jpeg);
+    };
+    encodeAnnexBKeyframeToJpeg(frame, { signal: controller.signal }).then(
+      jpeg => finish(null, jpeg),
+      err => finish(err)
+    );
+  }
+
+  return new Promise((resolve, reject) => {
+    const complete = (err, jpeg) => {
+      signal.removeEventListener('abort', onAbort);
+      job.clients.delete(complete);
+      if (err) reject(err);
+      else resolve(jpeg);
+    };
+    const onAbort = () => {
+      complete(new Error('Snapshot aborted'));
+      if (!job.clients.size) {
+        // A retry can arrive before the killed child settles.
+        snapshotJobs.delete(job);
+        job.controller.abort();
+      }
+    };
+    job.clients.add(complete);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 // Exported (with tracker and originPolicy) for in-process tests; it only listens when run directly.
 export const server = http.createServer(async (req, res) => {
   if (!originPolicy.isHostAllowed(req)) {
@@ -1252,7 +1298,7 @@ export const server = http.createServer(async (req, res) => {
     try {
       const kf = await rawHub.captureKeyframe(streamKey, { timeoutMs: 8000, signal: abortCtrl.signal });
       if (clientGone || res.destroyed || req.aborted) return;
-      const img = await encodeAnnexBKeyframeToJpeg(kf, { signal: abortCtrl.signal, timeoutMs: 8000 });
+      const img = await shareSnapshotEncode(streamKey, kf, abortCtrl.signal);
       if (clientGone || res.destroyed || res.headersSent) return;
       res.writeHead(200, {
         'Content-Type': 'image/jpeg',
