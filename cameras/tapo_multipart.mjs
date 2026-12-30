@@ -2,6 +2,31 @@ const BOUNDARY = Buffer.from('----device-stream-boundary--');
 const MAX_INCOMING_BUF_BYTES = 8 * 1024 * 1024;
 const EMPTY = Buffer.alloc(0);
 
+const MAX_RESPONSE_HEADER_BYTES = 64 * 1024;
+
+// Count through CRLFCRLF, leaving coalesced media in the original socket chunk.
+export function createTapoResponseHeaderReader() {
+  let pending;
+  let used = 0;
+  return (chunk) => {
+    const prefix = chunk.subarray(0, MAX_RESPONSE_HEADER_BYTES - used);
+    if (pending) prefix.copy(pending, used);
+    const data = pending ? pending.subarray(0, used + prefix.length) : prefix;
+    const end = data.indexOf('\r\n\r\n', Math.max(0, used - 3));
+    if (end !== -1) {
+      pending = null;
+      return { header: data.toString('latin1', 0, end), bodyOffset: end + 4 - used };
+    }
+    if (data.length === MAX_RESPONSE_HEADER_BYTES) return { tooLarge: true };
+    if (!pending) {
+      pending = Buffer.allocUnsafe(MAX_RESPONSE_HEADER_BYTES);
+      prefix.copy(pending);
+    }
+    used = data.length;
+    return null;
+  };
+}
+
 export function createTapoMultipartReader(onVideo, onOverflow) {
   let buf = EMPTY;
   let used = 0;

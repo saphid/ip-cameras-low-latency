@@ -22,6 +22,7 @@ import { spawn } from 'node:child_process';
 import { applyCameraName, frameAncestorsCsp, loadConfig } from './config.mjs';
 import { HomeAssistantMqttBridge, loadMqttBridgeEnv } from './ha_mqtt_bridge.mjs';
 import { HomeAssistantPTZ, FrigatePersonTracker } from './ptz_tracker.mjs';
+import { createTapoMultipartReader, createTapoResponseHeaderReader } from '../tapo_multipart.mjs';
 import { RawTapoStreamHub } from './raw_stream_hub.mjs';
 import { DirectTapoPTZ } from './direct_tapo_ptz.mjs';
 import { upgradeWebSocket } from './raw_ws.mjs';
@@ -46,7 +47,6 @@ let haBridge = null;
 
 const ALLOWED_STREAMS = new Set(['tapo_c660_4k', 'tapo_c660_4k_h264', 'tapo_c660_720p']);
 const RAW_ALLOWED_STREAMS = new Set(['4k', '720p']);
-const BOUNDARY = Buffer.from('----device-stream-boundary--');
 
 const WS_SOFT_BACKPRESSURE_BYTES = 256 * 1024;
 const WS_RESUME_BYTES = 64 * 1024;
@@ -444,21 +444,23 @@ export class TapoPublisher {
 
     const s1 = net.connect(creds.port, creds.host, () => s1.write(buildReq()));
     s1.setTimeout(5000, () => s1.destroy());
-    let h1 = '';
+    const readChallenge = createTapoResponseHeaderReader();
+    let challenge;
     s1.on('error', (err) => {
       this.lastError = `tapo challenge failed: ${err.message}`;
     });
     s1.on('data', (d) => {
-      h1 += d.toString('latin1');
-      if (h1.includes('\r\n\r\n')) s1.destroy();
+      challenge = readChallenge(d);
+      if (challenge) s1.destroy();
     });
     s1.on('close', () => {
       if (this.stopping || this.ff !== ff) return;
+      const h1 = challenge?.header || '';
       const realm = (h1.match(/realm="([^"]+)"/) || [])[1];
       const nonce = (h1.match(/nonce="([^"]+)"/) || [])[1];
       const opaque = (h1.match(/opaque="([^"]+)"/) || [])[1] || '';
       if (!realm || !nonce) {
-        this.lastError = 'tapo digest challenge missing';
+        this.lastError = challenge?.tooLarge ? 'tapo response header too large' : 'tapo digest challenge missing';
         this._cleanupPipeline();
         this._scheduleReconnect();
         return;
@@ -480,8 +482,7 @@ export class TapoPublisher {
         s2.destroy();
       });
 
-      let buf = Buffer.alloc(0);
-      let headerParsed = false;
+      let readHeader = createTapoResponseHeaderReader();
       let key = null;
       let iv = null;
       let videoStarted = false;
@@ -494,13 +495,71 @@ export class TapoPublisher {
         this.lastError = `tapo stream error: ${err.message}`;
       });
 
+      const readMultipart = createTapoMultipartReader((pay, encrypted) => {
+        let ts = pay;
+        if (encrypted) {
+          try {
+            const dec = crypto.createDecipheriv('aes-128-cbc', key, iv);
+            ts = Buffer.concat([dec.update(pay), dec.final()]);
+          } catch (e) {
+            console.warn(`[${this.streamName}] decrypt error: ${e.message}`);
+            return;
+          }
+        }
+        const vOut = [];
+        const aOut = [];
+        for (let off = 0; off + 188 <= ts.length; off += 188) {
+          if (ts[off] !== 0x47) continue;
+          const pid = ((ts[off + 1] & 0x1F) << 8) | ts[off + 2];
+          if (pid === 0x45) {
+            const pusi = (ts[off + 1] & 0x40) !== 0;
+            const afc = (ts[off + 3] >> 4) & 3;
+            let p = off + 4;
+            if (afc === 2) continue;
+            if (afc === 3) p += 1 + ts[p];
+            if (p >= off + 188) continue;
+            const pl = ts.subarray(p, off + 188);
+            const data = (pusi && pl[0] === 0 && pl[1] === 0 && pl[2] === 1)
+              ? pl.subarray(9 + pl[8])
+              : (!pusi ? pl : null);
+            if (data && data.length) aOut.push(data);
+          } else {
+            const pkt = ts.subarray(off, off + 188);
+            if (!videoStarted) {
+              if (pid === 0x0000 || pid === 0x1000) {
+                if (patPmtPkts.length < 4) patPmtPkts.push(Buffer.from(pkt));
+              } else if (pid === 0x44 && pkt.includes(kfNal)) {
+                videoStarted = true;
+                for (const hdrPkt of patPmtPkts) vOut.push(hdrPkt);
+                patPmtPkts = [];
+                vOut.push(pkt);
+              }
+            } else {
+              vOut.push(pkt);
+            }
+          }
+        }
+        if (videoStarted && vOut.length && !vPipe.destroyed) {
+          vPipe.write(Buffer.concat(vOut));
+        }
+        if (videoStarted && aOut.length && !aPipe.destroyed && aPipe.writableLength < 16 * 1024) {
+          aPipe.write(Buffer.concat(aOut));
+        }
+      }, () => {
+        console.warn(`[${this.streamName}] fallback multipart buffer overflow`);
+      });
+
       s2.on('data', (chunk) => {
         if (this.ff !== ff) { s2.destroy(); return; }
-        buf = Buffer.concat([buf, chunk]);
-        if (!headerParsed) {
-          const idx = buf.indexOf('\r\n\r\n');
-          if (idx === -1) return;
-          const hdrStr = buf.subarray(0, idx).toString('latin1');
+        if (readHeader) {
+          const result = readHeader(chunk);
+          if (!result) return;
+          if (result.tooLarge) {
+            this.lastError = 'tapo response header too large';
+            s2.destroy();
+            return;
+          }
+          const hdrStr = result.header;
           const kx = (hdrStr.match(/Key-Exchange:\s*([^\r\n]+)/i) || [])[1] || '';
           const kNonce = (kx.match(/nonce="([^"]+)"/) || [])[1];
           if (!kNonce) {
@@ -510,83 +569,13 @@ export class TapoPublisher {
           }
           key = md5buf(`${kNonce}:${creds.pass}`);
           iv = md5buf(`${creds.user}:${kNonce}`);
-          buf = buf.subarray(idx + 4);
-          headerParsed = true;
+          chunk = chunk.subarray(result.bodyOffset);
+          readHeader = null;
           this.lastError = null;
           console.log(`[${this.streamName}] connected to Tapo C660 (${this.resolution}/${this.videoCodec})`);
           this._onConnected();
         }
-
-        while (true) {
-          const bIdx = buf.indexOf(BOUNDARY);
-          if (bIdx === -1) break;
-          const pStart = bIdx + BOUNDARY.length + 2;
-          const pHdrEnd = buf.indexOf('\r\n\r\n', pStart);
-          if (pHdrEnd === -1) break;
-          const pHdr = buf.subarray(pStart, pHdrEnd).toString('latin1');
-          const cl = parseInt((pHdr.match(/Content-Length:\s*(\d+)/i) || [])[1] || '0', 10);
-          const ct = ((pHdr.match(/Content-Type:\s*([^\r\n]+)/i) || [])[1] || '').trim();
-          const enc = ((pHdr.match(/X-If-Encrypt:\s*(\d+)/i) || [])[1] || '0').trim();
-          const payStart = pHdrEnd + 4;
-          if (payStart + cl > buf.length) break;
-          const pay = buf.subarray(payStart, payStart + cl);
-          buf = buf.subarray(payStart + cl);
-
-          if (ct === 'video/mp2t' && cl > 0) {
-            let ts = pay;
-            if (enc === '1') {
-              try {
-                const dec = crypto.createDecipheriv('aes-128-cbc', key, iv);
-                ts = Buffer.concat([dec.update(pay), dec.final()]);
-              } catch (e) {
-                console.warn(`[${this.streamName}] decrypt error: ${e.message}`);
-                continue;
-              }
-            }
-            const vOut = [];
-            const aOut = [];
-            for (let off = 0; off + 188 <= ts.length; off += 188) {
-              if (ts[off] !== 0x47) continue;
-              const pid = ((ts[off + 1] & 0x1F) << 8) | ts[off + 2];
-              if (pid === 0x45) {
-                const pusi = (ts[off + 1] & 0x40) !== 0;
-                const afc = (ts[off + 3] >> 4) & 3;
-                let p = off + 4;
-                if (afc === 2) continue;
-                if (afc === 3) p += 1 + ts[p];
-                if (p >= off + 188) continue;
-                const pl = ts.subarray(p, off + 188);
-                const data = (pusi && pl[0] === 0 && pl[1] === 0 && pl[2] === 1)
-                  ? pl.subarray(9 + pl[8])
-                  : (!pusi ? pl : null);
-                if (data && data.length) aOut.push(data);
-              } else {
-                const pkt = ts.subarray(off, off + 188);
-                if (!videoStarted) {
-                  if (pid === 0x0000 || pid === 0x1000) {
-                    if (patPmtPkts.length < 4) patPmtPkts.push(Buffer.from(pkt));
-                  } else if (pid === 0x44 && pkt.includes(kfNal)) {
-                    videoStarted = true;
-                    for (const hdrPkt of patPmtPkts) vOut.push(hdrPkt);
-                    patPmtPkts = [];
-                    vOut.push(pkt);
-                  }
-                } else {
-                  vOut.push(pkt);
-                }
-              }
-            }
-            if (videoStarted && vOut.length && !vPipe.destroyed) {
-              vPipe.write(Buffer.concat(vOut));
-            }
-            if (videoStarted && aOut.length && !aPipe.destroyed && aPipe.writableLength < 16 * 1024) {
-              aPipe.write(Buffer.concat(aOut));
-            }
-          }
-        }
-        if (buf.length > 8 * 1024 * 1024) {
-          buf = buf.subarray(buf.length - 1024 * 1024);
-        }
+        if (chunk.length) readMultipart(chunk);
       });
 
       s2.on('close', () => {
